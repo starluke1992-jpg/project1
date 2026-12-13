@@ -5,6 +5,7 @@
 这个框架的用途是：拿你自己的真实数据检验这类方法实际能做到什么水平，并用原文没有提供的检验（分段表现、参数敏感性、Deflated Sharpe、PBO、因子分解等）判断结果可不可信。
 
 **对原文和本代码的分析见 [ANALYSIS.md](ANALYSIS.md)**；`python tools/article_checks.py` 可以用原文自己的数字复算其中的核算。
+**真实数据回测结果见 [REAL_DATA_RESULTS.md](REAL_DATA_RESULTS.md)**：原文同区间夏普 1.16（原文 2.16），全样本 2009–2026 夏普 1.24。
 
 ## 快速开始
 
@@ -28,6 +29,15 @@ python -m pytest -q tests                                                   # �
 > 合成数据上的结果没有任何投资含义。`make_synthetic.py --trend 1.5` 可以生成趋势很强的假数据，此时组合夏普能到 2 以上。这说明在趋势充沛的环境里，这类架构会机械地产生很高的夏普，并不能证明策略本身有效。
 
 ## 换成真实数据
+
+**用免费数据源一键构建**（Yahoo Finance + 新浪期货，52 个品种，需要能访问这两个网站）：
+
+```bash
+python tools/fetch_real_data.py --out data_real      # 首次约 30–60 分钟，之后读缓存
+python run_backtest.py --data data_real --out output_real --start 2008-01-01 --benchmarks IF ES
+```
+
+构建方法和各品种的数据质量见生成的 `data_real/DATA_NOTES.md`。有万得、彭博或交易所数据时，按下面的格式自己准备，质量更好：
 
 ```
 data/
