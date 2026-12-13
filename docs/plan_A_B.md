@@ -131,6 +131,9 @@
 | A5 实盘 | 小资金起步；每月按清单执行；每季度复核 | 按第 6 节监控 |
 
 **当前状态（代码）：** A0 的面板构建（`allocation/data.py`）、A1 的引擎和三个基准、A2 的 v1 和挑战者都已写好并有单元测试，用合成数据跑通了全流程。还没有用真实数据跑过：数据网站在云端被拦，取到数据后运行 `python -m research run A` 即可。A3 的稳健性测试（参数、逐个去掉资产、成本翻倍、推迟成交）还没写。
+评估模块 1–5（趋势过滤检验、捕获率与市场环境、收益归因、压力情景、复制度检验）已写好并有单元测试，
+用合成数据跑通：`python -m research evaluate A`。压力情景只统计落在评估区间内的窗口，复制度检验的目标净值
+（作者 2026 年的净值）属于留出期，要等规则冻结后用 `--period holdout --confirm-holdout` 运行。
 
 ### 2.6 作者的三个工具放在哪里
 
@@ -275,7 +278,13 @@ futures/              # 已有部分：方案 B
   strategies.py       # 已有：B2 仓位（板块上限、波动率目标）、B1
   engine.py           # 待做：整数手、保证金、涨跌停（目前共用 allocation/backtest.py）
 research/
-  __main__.py         # 已有：回测入口 python -m research run A|B1|B2|B
+  __main__.py         # 已有：回测入口 python -m research run A|B1|B2|B；评估 python -m research evaluate A
+  evaluate.py         # 已有：评估报告（模块 1–5）
+  trend_eval.py       # 已有：趋势过滤检验（空仓期收益、交易统计、随机择时基准）
+  capture.py          # 已有：捕获率、市场环境
+  attribution.py      # 已有：逐步叠加归因、按资产拆贡献
+  stress.py           # 已有：历史情景、集中度、假设冲击
+  replication.py      # 已有：和外部目标净值比较
   trials.csv          # 试验登记（第一次用真实数据回测时生成）
   robustness.py       # 待做：参数测试、逐个去掉资产、平移起点、成本翻倍、推迟成交
   metrics.py          # 已有：各项指标、事前和事后波动对比（缩减夏普待做）

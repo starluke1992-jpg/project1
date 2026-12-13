@@ -225,6 +225,29 @@ www.shfe.com.cn, www.ine.cn, openctp.cn
 - 时间顺序：信号日收盘计算，下一个交易日收盘成交；测试里有截断检查，保证不用未来数据。
 - 原则、规则和验收标准见 [docs/plan_A_B.md](docs/plan_A_B.md)。
 
+### 方案 A 的评估（模块 1–5）
+
+```bash
+.venv/bin/python -m research evaluate A                       # 开发期
+.venv/bin/python -m research evaluate A --target data/private/target_nav.csv   # 带复制度检验
+.venv/bin/python -m research evaluate A --period holdout --confirm-holdout     # 规则冻结后
+.venv/bin/python -m research evaluate A --synthetic --n-random 100             # 合成数据测通
+```
+
+报告写到 `reports/A_evaluation_<区间>.md`，五部分：
+
+1. **趋势过滤检验**（`research/trend_eval.py`）：有、无过滤对比；空仓期资产收益是不是真的更差；
+   交易统计（胜率、赔率、盈亏比、每笔期望、持有天数，口径同作者 11/5、12/1 两篇）和加权赔率拆解；
+   随机择时基准：把"持有/空仓"序列在评估区间内循环平移，看真实信号是否明显好于随机时点。
+2. **捕获率与市场环境**（`research/capture.py`）：上行/下行捕获、相关性、贝塔；按股债涨跌分四种环境。
+3. **收益归因**（`research/attribution.py`）：纯风险平价 → 加上限 → 加趋势过滤 → 扣成本，逐步叠加；按资产拆贡献。
+4. **压力情景**（`research/stress.py`）：2013 钱荒、2016 年底债灾、2022 海外股债双杀、2026 年两段等窗口
+   （只统计完全落在评估区间内的）；集中度；股债同跌、长债大跌等假设冲击。
+5. **复制度检验**（`research/replication.py`）：和一条外部目标净值比较相关性、跟踪误差、捕获率。
+   目标文件是 CSV：第一列日期，第二列目标净值，第三列（可选）基准净值。这类文件涉及第三方产品业绩，
+   放在 `data/private/`（已在 .gitignore 里，不进 git）；`data/private/target_nav.csv` 存在时自动使用。
+   目标净值不在评估区间内就跳过——作者 2026 年的净值属于留出期，要等规则冻结后再比较。
+
 ## 后续规划
 
 在单品种信号之上搭组合层（ETF 趋势过滤风险平价、期货杠杆风险平价 + 趋势 CTA）的原则和实现路径，

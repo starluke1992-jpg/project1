@@ -6,6 +6,8 @@
   python -m research run B                    # B1 + B2 + 60/40 组合
   python -m research run A --synthetic        # 用合成数据验证代码能跑通（结果没有任何意义）
   python -m research run A --period holdout --confirm-holdout   # 留出期：规则冻结后只跑一次
+  python -m research evaluate A               # 方案 A 评估模块 1–5（开发期）
+  python -m research evaluate A --synthetic --n-random 100   # 合成数据测通
 
 真实数据来自 data/cache/（先运行 python -m datasource universe；B 还需要 python -m futures build）。
 每次用真实数据运行都会登记到 research/trials.csv。报告写到 reports/（合成数据写到 reports/synthetic/）。
@@ -31,6 +33,7 @@ from .report import md_table, write_report
 from .trials import count_trials, log_trial
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_TARGET = ROOT / "data" / "private" / "target_nav.csv"   # 复制度检验的目标净值（不进 git）
 A_COSTS_BPS = {"equity": 3.5, "bond": 3.5, "gold": 3.5, "commodity": 6.5}   # 佣金万1.5 + 滑点
 A_QDII = {"spx": 6.5}
 B1_COMMODITIES = ["CU", "AL", "RB", "I", "M", "Y", "TA", "MA", "SC"]
@@ -144,6 +147,30 @@ def run_b(which: str, synthetic: bool):
     return results, notes, extra
 
 
+def cmd_evaluate(args) -> int:
+    from .evaluate import evaluate_plan_a, write_evaluation
+    from .replication import load_target
+
+    try:
+        panel = _load_a(args.synthetic)
+    except ValueError as e:
+        print(f"数据不足：{e}")
+        return 1
+    costs = pd.Series({a: A_QDII.get(a, A_COSTS_BPS.get(c, 3.5)) for a, c in panel.classes.items()})
+    target = benchmark = None
+    target_path = Path(args.target) if args.target else DEFAULT_TARGET
+    if args.target or (DEFAULT_TARGET.exists() and not args.synthetic):
+        target, benchmark = load_target(target_path, args.target_col, args.benchmark_col)
+    text, _ = evaluate_plan_a(panel, costs, args.period, args.n_random, args.seed, target, benchmark,
+                              synthetic=args.synthetic)
+    out = Path(args.out) / ("synthetic" if args.synthetic else "")
+    path = write_evaluation(text, out, args.period)
+    print(f"评估报告：{path}")
+    if args.synthetic:
+        print("（合成数据，只验证评估代码能跑通，结果不代表任何真实表现）")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m research")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -154,11 +181,25 @@ def main(argv=None) -> int:
     p.add_argument("--synthetic", action="store_true", help="用合成数据验证代码（结果没有意义，不登记）")
     p.add_argument("--out", default=str(ROOT / "reports"))
     p.add_argument("--note", default="", help="写进试验登记的备注")
+
+    e = sub.add_parser("evaluate", help="方案 A 的评估模块 1–5（趋势过滤、捕获率、归因、压力、复制度）")
+    e.add_argument("plan", choices=["A"])
+    e.add_argument("--period", choices=["dev", "holdout", "full"], default="dev")
+    e.add_argument("--confirm-holdout", action="store_true", help="确认规则已冻结，才允许看留出期")
+    e.add_argument("--synthetic", action="store_true", help="用合成数据验证代码（结果没有意义）")
+    e.add_argument("--n-random", type=int, default=500, help="随机择时基准的平移次数")
+    e.add_argument("--seed", type=int, default=0)
+    e.add_argument("--target", help=f"目标净值 CSV（默认 {DEFAULT_TARGET.relative_to(ROOT)}，存在时自动使用）")
+    e.add_argument("--target-col", help="目标净值列名，默认第一列")
+    e.add_argument("--benchmark-col", help="基准列名，默认第二列（没有就不算捕获率）")
+    e.add_argument("--out", default=str(ROOT / "reports"))
     args = ap.parse_args(argv)
 
-    if args.period == "holdout" and not args.confirm_holdout and not args.synthetic:
-        print("留出期只能在规则冻结后跑一次。确认要跑，请加 --confirm-holdout（会记入试验登记）。")
+    if args.period in ("holdout", "full") and not args.confirm_holdout and not args.synthetic:
+        print("留出期（以及包含留出期的全样本）只能在规则冻结后跑一次。确认要跑，请加 --confirm-holdout。")
         return 2
+    if args.cmd == "evaluate":
+        return cmd_evaluate(args)
 
     try:
         if args.plan == "A":
