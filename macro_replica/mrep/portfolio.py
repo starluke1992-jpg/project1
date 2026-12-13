@@ -31,6 +31,7 @@ class Result:
     netting: Dict[str, float] = field(default_factory=dict)   # 跨模块轧差节省
     option_ret: pd.Series = None       # 期权腿损益（未扣成本）
     option_cost: pd.Series = None
+    engine_target: Dict[str, pd.DataFrame] = None   # 各引擎（及保护层）缩放后的目标仓位，轧差、缓冲之前
 
 
 def _cost_rates(md: MarketData, cfg: Config):
@@ -304,6 +305,8 @@ def run(md: MarketData, cfg: Config, ctx: Context = None, standalone: bool = Tru
             eng_ret["D"] = r_full
     engine_ret = pd.DataFrame(eng_ret, index=md.returns.index)
 
+    engine_target = {key: eng[key].mul(ew[key] * scale, axis=0) for key in live}
+    engine_target["D_overlay"] = ov_fut.mul(scale, axis=0)
     return Result(nav, ret, gross_ret, cost, fee, pos, engine_ret, engine_contrib,
                   class_contrib, ov, scale, cfg, engine_w=ew, turnover=turnover, netting=netting,
-                  option_ret=opt_ret, option_cost=opt_cost)
+                  option_ret=opt_ret, option_cost=opt_cost, engine_target=engine_target)

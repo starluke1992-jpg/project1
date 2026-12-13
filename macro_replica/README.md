@@ -22,6 +22,8 @@ python -m pytest -q tests                                                   # �
 常用参数：`--benchmarks IF ES`（微笑曲线、压力区间的基准）、`--mix-bench IF ES`（混合配置与收益叠加测试；可以是 universe 中的品种，也可以放 `<数据目录>/benchmarks/<名称>.csv`，如沪深300全收益指数）、
 `--engine-alloc erc`、`--max-leverage 16`（名义杠杆上限，默认 8；上限太低时组合达不到 16% 目标波动）、`--vol-horizon 1`（按日收益波动校准，默认按 5 日）、`--start/--end`、`--mgmt-fee/--perf-fee`。
 
+`python tools/attribution.py --data <数据> --out <目录> [与 run_backtest 相同的配置参数] --window 起 止` 输出按品种、资产组、引擎的收益归因和杠杆使用（attribution.md、png、csv）。
+
 `make_synthetic.py --async-frac 0.6 --crashes 4` 生成带"收盘不同步"和急跌的合成数据，用来检验协方差估计和尾部保护。
 
 输出在 `output/` 中：`report.md`（报告）、`charts.png`（净值/回撤/波动/引擎相关）、`daily_returns.csv`（含换手、引擎权重）、`latest_positions.csv`、`sweep.csv`。
