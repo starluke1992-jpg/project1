@@ -11,8 +11,8 @@ import pandas as pd
 
 from .config import Config
 from .data import MarketData
-from .signals import (CovCache, carry_signal, erc_weights, risk_budget_weights,
-                      scale_to_vol, tsmom)
+from .signals import (CovCache, carry_signal, combine_sleeves, erc_weights, erc_weights_legacy,
+                      risk_budget_weights, scale_to_vol, tsmom, xsmom)
 
 
 class Context:
@@ -22,7 +22,7 @@ class Context:
         from .signals import ewm_vol, tradable_mask
         self.vol = ewm_vol(md.returns, cfg.vol_halflife, cfg.ann_factor, cfg.vol_floor)
         self.tradable = tradable_mask(md.active, cfg.min_history)
-        self.cov = CovCache(md.returns, cfg.cov_halflife, cfg.ann_factor)
+        self.cov = CovCache(md.returns, cfg.cov_halflife, cfg.ann_factor, cfg.cov_overlap)
 
 
 def _cols(md: MarketData, classes=None, region=None):
@@ -57,14 +57,40 @@ def _finalize(signal, md, ctx, cfg, cols):
     return scale_to_vol(W, ctx.cov, cfg.engine_target_vol)
 
 
+def _finalize_sleeves(sleeves, md, ctx, cfg, cols):
+    """独立子模块：每个 sleeve 各自做风险预算并缩放到引擎目标波动，加权合成后再整体缩放。"""
+    keep = []
+    for sig, w in sleeves:
+        if sig is None:
+            continue
+        sig = sig.reindex(columns=md.returns.columns)
+        others = [c for c in sig.columns if c not in set(cols)]
+        if others:
+            sig[others] = np.nan
+        keep.append((sig, w))
+    W = combine_sleeves(keep, ctx.vol, md.universe, ctx.tradable, ctx.cov,
+                        cfg.engine_target_vol, cfg.signal_smooth)
+    return scale_to_vol(W, ctx.cov, cfg.engine_target_vol)
+
+
 # ------------------------------------------------------------------ A
 def engine_a(md: MarketData, ctx: Context, cfg: Config) -> pd.DataFrame:
-    """跨资产时间序列动量（Moskowitz-Ooi-Pedersen 2012）+ 期限结构 carry（Koijen et al. 2018）。"""
+    """跨资产时间序列动量（Moskowitz-Ooi-Pedersen 2012）+ 截面动量（Asness et al. 2013）
+    + 期限结构 carry（Koijen et al. 2018）。"""
     cols = _cols(md, classes=cfg.a_asset_classes)
-    trend = tsmom(md.prices[cols], ctx.vol[cols], cfg.a_lookbacks, cfg.ann_factor)
-    carry = carry_signal(md.carry[cols], ctx.vol[cols], md.universe.loc[cols], cfg.a_carry_smooth)
-    sig = _blend([(trend, cfg.a_trend_weight), (carry, cfg.a_carry_weight)])
-    return _finalize(sig, md, ctx, cfg, cols)
+    P, V, uni = md.prices[cols], ctx.vol[cols], md.universe.loc[cols]
+    carry = carry_signal(md.carry[cols], V, uni, cfg.a_carry_smooth)
+    if not cfg.independent_sleeves:      # 原版：多周期信号先平均，再与 carry 按信号幅度合成
+        trend = tsmom(P, V, cfg.a_lookbacks, cfg.ann_factor)
+        xs = xsmom(P, V, uni, cfg.ann_factor) if cfg.a_xs_weight > 0 else None
+        sig = _blend([(trend, cfg.a_trend_weight), (xs, cfg.a_xs_weight), (carry, cfg.a_carry_weight)])
+        return _finalize(sig, md, ctx, cfg, cols)
+    n = len(cfg.a_lookbacks)
+    sleeves = [(tsmom(P, V, (L,), cfg.ann_factor), cfg.a_trend_weight / n) for L in cfg.a_lookbacks]
+    if cfg.a_xs_weight > 0:
+        sleeves.append((xsmom(P, V, uni, cfg.ann_factor), cfg.a_xs_weight))
+    sleeves.append((carry, cfg.a_carry_weight))
+    return _finalize_sleeves(sleeves, md, ctx, cfg, cols)
 
 
 # ------------------------------------------------------------------ B
@@ -98,15 +124,21 @@ def engine_b(md: MarketData, ctx: Context, cfg: Config) -> pd.DataFrame:
         macro = pd.DataFrame(np.outer(g.fillna(np.nan), tilt.values), index=g.index, columns=cols)
         macro = macro.where(g.notna(), np.nan)
 
-    sig = _blend([(trend, cfg.b_trend_weight), (carry, cfg.b_carry_weight),
-                  (macro, cfg.b_macro_weight)])
-
-    # 防逆势：近 5 日价格朝持仓反方向剧烈运动（逼空/踩踏）时减仓
     vol_d = ctx.vol[cols] / np.sqrt(cfg.ann_factor)
     r5 = np.log(md.prices[cols]).diff(5) / (vol_d * np.sqrt(5))
-    squeeze = ((sig < 0) & (r5 > cfg.b_squeeze_sigma)) | ((sig > 0) & (r5 < -cfg.b_squeeze_sigma))
-    sig = sig.where(~squeeze, sig * cfg.b_squeeze_cut)
-    return _finalize(sig, md, ctx, cfg, cols)
+
+    def squeeze(x):   # 防逆势：近 5 日价格朝持仓反方向剧烈运动（逼空/踩踏）时减仓
+        x5 = r5.reindex(columns=x.columns)
+        hit = ((x < 0) & (x5 > cfg.b_squeeze_sigma)) | ((x > 0) & (x5 < -cfg.b_squeeze_sigma))
+        return x.where(~hit, x * cfg.b_squeeze_cut)
+
+    if not cfg.independent_sleeves:
+        sig = _blend([(trend, cfg.b_trend_weight), (carry, cfg.b_carry_weight),
+                      (macro, cfg.b_macro_weight)])
+        return _finalize(squeeze(sig), md, ctx, cfg, cols)
+    W = _finalize_sleeves([(trend, cfg.b_trend_weight), (carry, cfg.b_carry_weight),
+                           (macro, cfg.b_macro_weight)], md, ctx, cfg, cols)
+    return scale_to_vol(squeeze(W), ctx.cov, cfg.engine_target_vol)
 
 
 # ------------------------------------------------------------------ C
@@ -132,7 +164,8 @@ def engine_c(md: MarketData, ctx: Context, cfg: Config) -> pd.DataFrame:
         within = {c: inv[cls == c] / inv[cls == c].sum() for c in classes}
         hist = R.iloc[t - cfg.c_cov_window + 1:t + 1]
         sub = pd.DataFrame({c: hist[within[c].index] @ within[c] for c in classes})
-        cw = erc_weights(sub.cov().values * cfg.ann_factor) if len(classes) > 1 else np.array([1.0])
+        solver = erc_weights_legacy if cfg.c_erc_solver == "legacy" else erc_weights
+        cw = solver(sub.cov().values * cfg.ann_factor) if len(classes) > 1 else np.array([1.0])
         row = pd.Series(0.0, index=cols)
         for c, x in zip(classes, cw):
             row[within[c].index] = x * within[c]
@@ -161,11 +194,11 @@ def engine_d_leadlag(md: MarketData, ctx: Context, cfg: Config) -> pd.DataFrame:
 
     def metals():
         s = list(u.index[(u["asset_class"] == "commodity") & (u["sector"].str.lower() == "metal")])
-        return P[s].pct_change().fillna(0).mean(axis=1).add(1).cumprod() if s else None
+        return (P[s] / P[s].shift(1) - 1).fillna(0).mean(axis=1).add(1).cumprod() if s else None
 
     def gold():
         s = list(u.index[u["asset_class"] == "gold"])
-        return P[s].pct_change().fillna(0).mean(axis=1).add(1).cumprod() if s else None
+        return (P[s] / P[s].shift(1) - 1).fillna(0).mean(axis=1).add(1).cumprod() if s else None
 
     cu = pick("copper", metals)
     au = pick("gold", gold)
@@ -180,7 +213,7 @@ def engine_d_leadlag(md: MarketData, ctx: Context, cfg: Config) -> pd.DataFrame:
         fx = list(u.index[u["asset_class"] == "fx"])
         usd = None
         if fx:
-            idx_fx = P[fx].pct_change().fillna(0).mean(axis=1).add(1).cumprod()
+            idx_fx = (P[fx] / P[fx].shift(1) - 1).fillna(0).mean(axis=1).add(1).cumprod()
             usd = -np.tanh(_z_trend(idx_fx, L, cfg.ann_factor, cfg.vol_halflife) / 1.5)
 
     g = growth if growth is not None else pd.Series(np.nan, index=P.index)
@@ -201,11 +234,14 @@ def engine_d_leadlag(md: MarketData, ctx: Context, cfg: Config) -> pd.DataFrame:
     return _finalize(sig, md, ctx, cfg, cols)
 
 
-def tail_overlay(combined: pd.DataFrame, md: MarketData, ctx: Context, cfg: Config) -> pd.DataFrame:
-    """状态依存尾部保护：组合权益风险占比越高，越多地用空股指 + 多国债 + 多黄金对冲。
+def tail_overlay(combined: pd.DataFrame, md: MarketData, ctx: Context, cfg: Config):
+    """状态依存尾部保护：组合权益风险占比越高，越多地对冲净多头权益敞口。
 
-    原文用的是"非对称尾部凸性工具"（大概率是期权），这里没有期权数据，只能用期货近似，
-    所以拿不到真正的凸性，只是条件式降权益 beta。
+    返回 (期货叠加仓位, 看跌期权名义金额)：
+      - 股指端：d_hedge_instrument="futures" 时为空股指期货（原版）；="put" 时改为买入虚值看跌期权，
+        期货叠加里不再有这一腿，期权名义金额由 options.py 定价、计入收益。
+      - 避险资产端：多国债 + 多黄金（期货），按与股指端相同的风险量分配。
+    原文的"非对称尾部凸性工具"大概率是期权；futures 模式拿不到凸性，只是条件式降低权益 beta。
     """
     u = md.universe
     eq = (u["asset_class"] == "equity").reindex(combined.columns).values
@@ -221,14 +257,23 @@ def tail_overlay(combined: pd.DataFrame, md: MarketData, ctx: Context, cfg: Conf
     vol = ctx.vol.values
     trd = ctx.tradable.values
     out = np.zeros_like(W)
+    puts = np.zeros_like(W)
+    use_put = cfg.d_hedge_instrument == "put"
     m_eq, m_bd, m_au = cfg.d_hedge_mix
     for t in np.nonzero(H > 0)[0]:
         longs = np.where(eq & (W[t] > 0), W[t], 0.0)
-        out[t] += -m_eq * H[t] * longs / longs.sum()
+        if longs.sum() <= 0:
+            continue
+        leg = m_eq * H[t] * longs / longs.sum()
+        if use_put:
+            puts[t] += leg
+        else:
+            out[t] -= leg
         eq_vol = (longs * vol[t]).sum() / longs.sum()
         risk = H[t] * eq_vol
         for mask, frac in ((bd, m_bd), (au, m_au)):
             ok = mask & trd[t]
             if frac > 0 and ok.any():
                 out[t, ok] += frac * risk / ok.sum() / vol[t, ok]
-    return pd.DataFrame(out, index=combined.index, columns=combined.columns)
+    idx, cols = combined.index, combined.columns
+    return pd.DataFrame(out, index=idx, columns=cols), pd.DataFrame(puts, index=idx, columns=cols)

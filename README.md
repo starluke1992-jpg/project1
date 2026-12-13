@@ -142,3 +142,8 @@ python -m pytest -q
 测试覆盖指标公式、与截图表头数值的核对、与截图信号的吻合度、无未来函数（截断数据后之前的信号不变）、
 交易配对和统计，以及通达信 / 文华公式与 Python 版逐K线一致
 （用 `tests/formula_interpreter.py` 这个小解释器直接运行 `formulas/` 里的公式文本）。
+
+## 另一个项目：全球多资产四引擎组合（macro_replica/）
+
+[macro_replica/](macro_replica/README.md) 是按雪球文章《超越单资产贝塔的宿命》搭建的四引擎多资产组合回测框架（同类近似版），
+附带对原文和构建方法的分析：[macro_replica/ANALYSIS.md](macro_replica/ANALYSIS.md)。它的测试也包含在上面的 `pytest` 中。

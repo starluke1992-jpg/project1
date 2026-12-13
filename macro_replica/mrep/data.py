@@ -10,6 +10,7 @@ close 必须是"比例复权"的连续合约价格（不能出现负数）。
 near/far 为近月、次近月合约价格，near_expiry/far_expiry 为两者到期日，用于计算期限结构 carry。
 """
 import os
+import warnings
 from dataclasses import dataclass
 from typing import Optional
 
@@ -51,6 +52,13 @@ def load_data(path: str, start: Optional[str] = None, end: Optional[str] = None)
             raise FileNotFoundError(f"缺少价格文件: {f}")
         df = pd.read_csv(f, parse_dates=["date"]).sort_values("date").drop_duplicates("date")
         df = df.set_index("date")
+        if start:
+            df = df.loc[pd.Timestamp(start):]
+        if end:
+            df = df.loc[:pd.Timestamp(end)]
+        if df["close"].notna().sum() == 0:
+            warnings.warn(f"{sym} 在所选区间内没有价格数据，已跳过")
+            continue
         if (df["close"] <= 0).any():
             raise ValueError(f"{sym} 存在非正价格，请使用比例复权的连续合约")
         closes[sym] = df["close"].astype(float)
@@ -60,14 +68,13 @@ def load_data(path: str, start: Optional[str] = None, end: Optional[str] = None)
             days = (fe - ne).dt.days.replace(0, np.nan)
             carries[sym] = np.log(df["near"].astype(float) / df["far"].astype(float)) * 365.0 / days
 
+    if not closes:
+        raise ValueError("所选区间内没有任何品种有价格数据")
     raw = pd.DataFrame(closes).sort_index()
-    if start:
-        raw = raw.loc[pd.Timestamp(start):]
-    if end:
-        raw = raw.loc[:pd.Timestamp(end)]
+    raw.index = pd.DatetimeIndex(raw.index)
     active = raw.notna()
     prices = raw.ffill()
-    returns = prices.pct_change().where(active).fillna(0.0)
+    returns = (prices / prices.shift(1) - 1).where(active).fillna(0.0)   # 不用 pct_change：其填充行为在 pandas 2/3 间不同
     returns.iloc[0] = 0.0
     carry = pd.DataFrame(carries).reindex(index=raw.index, columns=raw.columns).ffill(limit=5)
 
@@ -78,3 +85,20 @@ def load_data(path: str, start: Optional[str] = None, end: Optional[str] = None)
         macro = m.reindex(m.index.union(raw.index)).ffill().reindex(raw.index)
 
     return MarketData(uni.loc[raw.columns], prices, returns, carry, macro, active)
+
+
+def load_series(path: str, name: str, md: MarketData = None) -> Optional[pd.Series]:
+    """读取一条基准收益序列：优先用 universe 里的同名品种，否则读 <path>/benchmarks/<name>.csv（date,close）。
+
+    用于和外部指数（如红利低波全收益 H20269）做混合配置测试。返回日收益，日期对齐到行情日历。
+    """
+    if md is not None and name in md.returns.columns:
+        return md.returns[name]
+    f = os.path.join(path, "benchmarks", f"{name}.csv")
+    if not os.path.exists(f):
+        return None
+    df = pd.read_csv(f, parse_dates=["date"]).sort_values("date").drop_duplicates("date").set_index("date")
+    px = df["close"].astype(float)
+    if md is not None:
+        px = px.reindex(px.index.union(md.returns.index)).ffill().reindex(md.returns.index)
+    return (px / px.shift(1) - 1).fillna(0.0).rename(name)
