@@ -1,3 +1,8 @@
 __pycache__/
 .pytest_cache/
 *.pyc
+.venv/
+data/cache/
+reports/synthetic/
+data/private/
+reports/private/
