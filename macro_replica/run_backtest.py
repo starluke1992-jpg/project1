@@ -131,6 +131,8 @@ def main():
     ap.add_argument("--hedge", choices=["futures", "put"], help="尾部保护股指端的工具")
     ap.add_argument("--engine-alloc", choices=["fixed", "erc"], help="引擎间分配方式")
     ap.add_argument("--sweep", action="store_true", help="跑参数敏感性扫描（72 组，几分钟）")
+    ap.add_argument("--max-leverage", type=float, help="名义总杠杆上限（默认 8；国内国债期货需要较高名义敞口，上限太低时组合达不到目标波动）")
+    ap.add_argument("--vol-horizon", type=int, help="波动校准用几日重叠收益（默认 5；1 = 按日收益波动校准，与原文口径一致）")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
 
@@ -140,6 +142,10 @@ def main():
         cfg.d_hedge_instrument = a.hedge
     if a.engine_alloc:
         cfg.engine_alloc = a.engine_alloc
+    if a.max_leverage:
+        cfg.max_gross_leverage = a.max_leverage
+    if a.vol_horizon:
+        cfg.vol_feedback_horizon = a.vol_horizon
     t0 = time.time()
     md = load_data(a.data, a.start, a.end)
     ctx = Context(md, cfg)
@@ -152,7 +158,7 @@ def main():
     L = ["# 四引擎组合回测报告", "",
          f"- 构建方法：{mode}；协方差 {cfg.cov_overlap} 日重叠收益；子信号独立缩放 {cfg.independent_sleeves}；"
          f"引擎分配 {cfg.engine_alloc}；尾部保护 {cfg.d_hedge_instrument if cfg.d_overlay_on else '关闭'}；"
-         f"波动校准 {cfg.vol_feedback}",
+         f"波动校准 {cfg.vol_feedback}（{cfg.vol_feedback_horizon} 日口径）；名义杠杆上限 {cfg.max_gross_leverage:g} 倍",
          f"- 数据：{md.returns.index[0].date()} ~ {md.returns.index[-1].date()}，{md.returns.shape[1]} 个品种",
          f"- 组合有效起点：{p0.date()}；目标波动 {cfg.port_target_vol:.0%}；"
          f"执行：收盘信号、{cfg.exec_lag} 日后收盘成交；rf=0（期货超额收益口径）",
