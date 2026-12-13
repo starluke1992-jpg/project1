@@ -248,6 +248,30 @@ www.shfe.com.cn, www.ine.cn, openctp.cn
    放在 `data/private/`（已在 .gitignore 里，不进 git）；`data/private/target_nav.csv` 存在时自动使用。
    目标净值不在评估区间内就跳过——作者 2026 年的净值属于留出期，要等规则冻结后再比较。
 
+### 作者 2.0 的公开近似（`replica/`）
+
+按作者文章里公开描述的做法搭一个近似模型。它的用途是推断作者近期的持仓和操作，不参与方案 A 的规则选择：
+方案 A 仍然只用开发期数据定规则，这里用到的 2026 年数据只做描述。
+
+- 资产池：文章点名的 12 个资产，用公开数据近似。A 股和 QDII 用 ETF（Yahoo），国债、黄金和商品用期货单个合约（新浪），
+  主力按前一日持仓量选，只往远月换（`replica/universe.py`、`sources.py`、`build.py`）。
+- 满负荷权重：每周一次，5 个大类等风险，大类内按波动率倒数；60 天风险窗口、RMT 去噪、目标波动 10%、杠杆不超过 4 倍。
+  另外实现了 HRP 和 HERC 作对照（`replica/hrp.py`）。
+- 负向趋势因子：每天算。趋势力度（对数价格回归斜率的 t 值）低于 0 就清仓、持有现金，被清掉的权重不分给别的资产。
+  窗口 15 天，国债单独用 60 天（`replica/model.py`）。
+- 参数怎么来的：`python -m replica calibrate`。分配方法和窗口，按文章披露的满负荷权重挑；
+  因子参数按 8 月一篇披露的进出日期挑，再用 11 月一篇披露的操作检验（`replica/calibrate.py`、`events.py`）。
+
+```bash
+.venv/bin/python -m replica fetch --refresh   # 下载 / 更新行情（需要放行 query1.finance.yahoo.com、stock2.finance.sina.com.cn）
+.venv/bin/python -m replica run               # 当前持仓、下一交易日的动作、最近进出、和作者披露的对照
+.venv/bin/python -m replica calibrate         # 参数校准
+```
+
+和作者有关的输入都放在 `data/private/`，报告写到 `reports/private/`，两处都在 .gitignore 里：
+`target_nav.csv` 是作者净值，`author_events.csv` 是进出场，`author_weights.csv` 是满负荷权重，格式见对应模块的说明。
+缺哪个文件，就跳过对应的那部分。
+
 ## 后续规划
 
 在单品种信号之上搭组合层（ETF 趋势过滤风险平价、期货杠杆风险平价 + 趋势 CTA）的原则和实现路径，

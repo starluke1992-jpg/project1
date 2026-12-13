@@ -69,12 +69,13 @@ def week_ends(index: pd.DatetimeIndex) -> pd.DatetimeIndex:
 def run_backtest(excess: pd.DataFrame, cash: pd.Series, target_fn, rebalance_dates, name: str = "",
                  cost_bps=0.0, band_abs: float = 0.0, band_rel: float = 0.0, lag: int = 1,
                  funded: bool = True, roll_flags: pd.DataFrame = None, extra: dict = None,
-                 params: dict = None) -> Result:
+                 params: dict = None, keep_nan: bool = False) -> Result:
     """target_fn(ctx) 返回目标权重 Series（不含现金；可返回 (权重, 事前波动)）。
 
     cost_bps：单边交易成本（基点），可以是数字或按资产的 Series。
     band_abs / band_rel：调整幅度小于净值的 band_abs，或小于目标权重的 band_rel 时，这个资产不调。
     roll_flags：期货换月标记（True 表示当天换月），换月当天按持仓 × 2 × 成本扣费。
+    keep_nan：True 时，目标权重为 NaN 的资产保持原持仓不动（不在返回值里的资产仍按 0 处理）。
     """
     assets = list(excess.columns)
     idx = excess.index
@@ -105,6 +106,7 @@ def run_backtest(excess: pd.DataFrame, cash: pd.Series, target_fn, rebalance_dat
         # 2) 到了执行日就调仓
         if t in pending:
             tgt = pending.pop(t)
+            tgt = np.where(np.isnan(tgt), w, tgt)              # NaN：保持原持仓（keep_nan）
             trade = tgt - w
             keep = np.abs(trade) < band_abs
             if band_rel > 0:
@@ -125,7 +127,12 @@ def run_backtest(excess: pd.DataFrame, cash: pd.Series, target_fn, rebalance_dat
                           cash=cash.iloc[: t + 1], weights=pd.Series(w, index=assets), extra=extra or {})
             out = target_fn(ctx)
             tgt, vol = out if isinstance(out, tuple) else (out, np.nan)
-            tgt = tgt.reindex(assets).fillna(0.0)
+            returned = tgt.index
+            tgt = tgt.reindex(assets)
+            if keep_nan:
+                tgt[~tgt.index.isin(returned)] = 0.0       # 没返回的资产仍按 0 处理
+            else:
+                tgt = tgt.fillna(0.0)
             targets[idx[t]] = tgt
             exante[idx[t]] = vol
             pending[t + lag] = tgt.to_numpy(dtype=float)

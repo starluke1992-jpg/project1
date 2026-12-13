@@ -288,6 +288,16 @@ research/
   trials.csv          # 试验登记（第一次用真实数据回测时生成）
   robustness.py       # 待做：参数测试、逐个去掉资产、平移起点、成本翻倍、推迟成交
   metrics.py          # 已有：各项指标、事前和事后波动对比（缩减夏普待做）
+replica/              # 已有：作者 2.0 的公开近似，用来推断作者近期的做法，不参与方案 A 的规则选择
+  universe.py         # 文章点名的 12 个资产和数据源
+  sources.py          # Yahoo ETF 日线、新浪期货单个合约日线（带缓存）
+  build.py            # 按前一日持仓量选主力的连续收益、回测面板
+  hrp.py              # HRP / HERC / 大类等风险，RMT 去噪，按目标波动放大的满负荷权重
+  model.py            # 每周满负荷权重 + 每日负向趋势开关（国债单独窗口）
+  events.py           # 和文章披露的进出场对照
+  calibrate.py        # 用披露的权重和操作挑参数
+  report.py           # 当前持仓、下一步动作、最近进出、净值对照
+  __main__.py         # python -m replica fetch | run | calibrate
 live/
   orders.py           # 生成调仓单
   reconcile.py        # 实盘和模型的偏差

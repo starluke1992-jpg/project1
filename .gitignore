@@ -5,3 +5,4 @@ __pycache__/
 data/cache/
 reports/synthetic/
 data/private/
+reports/private/
