@@ -14,6 +14,7 @@
   python -m risk_parity --strategy v3 --engines C,D         # V3 只用其中几个引擎
   python -m risk_parity --strategy v3 --scale fixed         # V3 用固定缩放系数（过去 156 周的平均事前波动）
   python -m risk_parity --strategy v3 --engine-weights C=3  # V3 引擎不等权：C 是其他引擎的 3 倍（占一半）
+  python -m risk_parity --strategy v3 --b-signal proxy --b-strength off   # V3 引擎 B 改回旧做法（价格代替宏观数据、每周满风险）
 """
 import argparse
 import itertools
@@ -85,7 +86,8 @@ def _main_v3(args):
     weekly, sig = load_v3_weekly(args.data_dir, args.refresh, args.cash_rate, args.tl_proxy_mult, args.foreign_lag)
     p = V3Params(target_vol=args.target_vol, halflife=args.halflife, cash_rate=args.cash_rate,
                  engines=args.engines, engine_weights=args.engine_weights, buffer=args.buffer, scale=args.scale,
-                 scale_window=args.scale_window)
+                 scale_window=args.scale_window, b_signal=args.b_signal, b_lags=args.b_lags,
+                 b_strength=args.b_strength)
     res = run_v3(weekly, sig, p, start=args.start, end=args.end)
     f2 = lambda v: f"{v:.2f}"
     print(f"{NAMES['v3']}：" + "、".join(ENGINE_NAMES[e] for e in p.engines))
@@ -95,6 +97,12 @@ def _main_v3(args):
               + "（只有部分引擎能运行的周，在这几个引擎之间按同样的比例分配）")
     else:
         print("引擎权重：等权")
+    if "B" in p.engines:
+        print("引擎 B 的宏观分：" + (f"真实宏观数据（G、I、K 取 {'/'.join(str(x) for x in p.b_lags)} 天前可见值的平均）"
+                                if p.b_signal == "data" else "用价格代替宏观数据（旧做法）")
+              + {"relative": f"；保留信号强弱（相对过去 {p.b_strength_window} 周的平均强度）",
+                 "absolute": "；保留信号强弱（绝对强度，平均风险低于其他引擎）",
+                 "off": "；每周缩放到满风险"}[p.b_strength])
     print("组合缩放：" + ("每周按协方差缩放到目标波动" if p.scale == "dynamic" else
                       f"固定缩放系数（目标波动 ÷ 过去 {p.scale_window} 周事前波动的平均值）"))
     print("绩效：")
@@ -140,19 +148,25 @@ def _main_v3(args):
             tuple(x for x in p.engines if x != e) for e in p.engines] if len(p.engines) > 1 else [p.engines]
         other = "fixed" if p.scale == "dynamic" else "dynamic"
         sub = lambda eng: {e: v for e, v in (p.engine_weights or {}).items() if e in eng} or None
-        specs = ([(c, sub(c), p.buffer, p.scale) for c in combos]
-                 + [(p.engines, p.engine_weights, b, p.scale) for b in (0.0, 0.1, 0.3) if b != p.buffer]
-                 + [(p.engines, p.engine_weights, p.buffer, other)])
+        specs = ([(c, sub(c), p.buffer, p.scale, {}) for c in combos]
+                 + [(p.engines, p.engine_weights, b, p.scale, {}) for b in (0.0, 0.1, 0.3) if b != p.buffer]
+                 + [(p.engines, p.engine_weights, p.buffer, other, {})])
         # 权重的对照：等权时加一行“C 占一半”，不等权时加一行等权
         if _weights_text(p.engines, p.engine_weights) != "等权":
-            specs.append((p.engines, None, p.buffer, p.scale))
+            specs.append((p.engines, None, p.buffer, p.scale, {}))
         elif "C" in p.engines and len(p.engines) > 1:
-            specs.append((p.engines, {"C": float(len(p.engines) - 1)}, p.buffer, p.scale))
-        for eng, wts, buf, scale in specs:
-            r = run_v3(weekly, sig, replace(p, engines=eng, engine_weights=wts, buffer=buf, scale=scale),
-                       start=res.nav.index[0], end=args.end)
+            specs.append((p.engines, {"C": float(len(p.engines) - 1)}, p.buffer, p.scale, {}))
+        # 引擎 B 的对照：换成另一种宏观分（真实数据 ↔ 价格代理，后者按旧做法每周满风险）
+        if "B" in p.engines:
+            alt = (dict(b_signal="proxy", b_strength="off") if p.b_signal == "data"
+                   else dict(b_signal="data", b_strength="relative"))
+            specs.append((p.engines, p.engine_weights, p.buffer, p.scale, alt))
+        b_text = lambda q: "—" if "B" not in q.engines else ("数据" if q.b_signal == "data" else "代理")
+        for eng, wts, buf, scale, extra in specs:
+            q = replace(p, engines=eng, engine_weights=wts, buffer=buf, scale=scale, **extra)
+            r = run_v3(weekly, sig, q, start=res.nav.index[0], end=args.end)
             s = perf_stats(r)
-            rows.append({"引擎": "".join(eng), "权重": _weights_text(eng, wts), "缓冲": buf,
+            rows.append({"引擎": "".join(eng), "权重": _weights_text(eng, wts), "B 宏观分": b_text(q), "缓冲": buf,
                          "缩放": {"dynamic": "动态", "fixed": "固定"}[scale],
                          "年化收益%": s["年化收益"] * 100,
                          "年化波动%": s["年化波动"] * 100, "夏普": s["夏普比率"], "最大回撤%": s["最大回撤"] * 100,
@@ -185,6 +199,16 @@ def _lookbacks(text: str) -> tuple:
     return out
 
 
+def _days(text: str) -> tuple:
+    try:
+        out = tuple(int(x) for x in text.split(","))
+    except ValueError:
+        raise argparse.ArgumentTypeError("写成用逗号分隔的天数，如 0,30,60")
+    if not out or min(out) < 0:
+        raise argparse.ArgumentTypeError("天数不能为负，至少写一个")
+    return out
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m risk_parity",
                                  description="风险平价回测：V1 中国四资产 / V2 全球风险平价 + 趋势跟踪")
@@ -201,6 +225,14 @@ def main(argv=None):
                          "fixed 缩放系数 = 目标波动 ÷ 过去 --scale-window 周事前波动的平均值，不随单周的协方差变化")
     ap.add_argument("--scale-window", type=int, default=156,
                     help="V3 --scale fixed：取过去多少周事前波动的平均值（不足时用已有的全部周），默认 156")
+    ap.add_argument("--b-signal", choices=["data", "proxy"], default="data",
+                    help="V3 引擎 B 的宏观分：data（默认）用真实宏观数据（增长、通胀、信用、资金、仓单）；"
+                         "proxy 用价格代替（旧做法）")
+    ap.add_argument("--b-lags", type=_days, default=(0, 30, 60),
+                    help="V3 引擎 B：增长、通胀、信用取几个时点（天前）可见值的平均，默认 0,30,60；写 0 只用最新读数")
+    ap.add_argument("--b-strength", choices=["relative", "absolute", "off"], default="relative",
+                    help="V3 引擎 B 的风险怎么随信号强弱变化：relative（默认）信号强弱相对过去 156 周的平均水平，"
+                         "平均风险和其他引擎相同；absolute 所有信号都满分时才是满风险；off 每周都缩放到满风险（旧做法）")
     ap.add_argument("--trend-weight", type=float,
                     help="趋势部分的权重（0~1）：组合 = (1−θ)×风险平价 + θ×趋势。默认 V1 为 0，V2 为 0.25")
     ap.add_argument("--trend-lookbacks", type=_lookbacks, default=(4, 13, 26, 52),

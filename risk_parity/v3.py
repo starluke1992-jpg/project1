@@ -10,10 +10,14 @@
   国内商品期货的展期收益（期限结构；只有国内期货拿得到）占 1/4。
 引擎 B · 中国宏观
   只交易国内资产：沪深300、中证500、2/5/10/30 年国债期货、21 个商品期货、黄金、人民币。
-  拿不到宏观数据（信贷脉冲、PMI 等），用市场价格代替：工业品和中证500 的走势代表增长，
-  能化和农产品代表通胀，10 年国债期货代表货币条件。增长、通胀向上做多股票和商品、做空债券，
-  反之相反（同一作者 2025 年初文章的思路）；再和各资产自己的趋势各占一半。
-  板块之间风险均衡；某个资产 4 周内出现反向的极端行情（超过 2 倍标准差）时，这个仓位清零。
+  一半是宏观分：用真实宏观数据算的增长 G、通胀 I、信用 K、资金 L、仓单 S（见 cn_macro.py），
+  按经济关系映射到各类资产（股票 (G+K+L−I)/4，国债 (L−G−I−K)/4，黑色 G、I、K、S 的平均，
+  其他商品 G、I、S 的平均，黄金 (L−G)/2，人民币 (G−L)/2）；另一半是各资产自己 13、26 周的趋势。
+  板块之间风险均衡；保留信号强弱：信号弱时仓位按比例变小。强弱按相对值算：本周的强度（所有信号都是
+  满分 ±1 时为 1）÷ 过去 156 周的平均强度，所以引擎 B 的长期平均风险和其他引擎一样（b_strength）。
+  某个资产 4 周内出现反向的极端行情（超过 2 倍标准差）时，这个仓位清零。
+  旧做法是 b_signal="proxy" + b_strength="off"：用价格代替宏观数据（工业品和中证500 代表增长，
+  能化和农产品代表通胀，10 年国债期货代表货币条件），并且每周都缩放到满风险。
 引擎 C · 跨区风险平价
   V2 的风险平价部分：A股、美股、日股、印度股、中美长债、国内商品篮子、全球商品、黄金，
   四类资产风险预算各 25%，等风险贡献。国内商品篮子穿透到各个期货合约，和其他引擎的仓位合并。
@@ -36,6 +40,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
+from . import cn_macro
 from .engine import WEEKS, Params, target_positions
 from .v3_data import CLASSES_V3, LABELS_V3, SECTORS_CN, SINA_FUT
 
@@ -102,6 +107,13 @@ class V3Params:
     macro_lookbacks: tuple = (13, 26)
     vix_lookbacks: tuple = (4, 13)
     breakout_z: float = 2.0           # 引擎 B：4 周反向走势超过几倍标准差时清零
+    b_signal: str = "data"            # 引擎 B 的宏观分："data" 真实宏观数据；"proxy" 用价格代替（旧做法）
+    b_lags: tuple = (0, 30, 60)       # 引擎 B：G、I、K 取几个时点（天前）可见值的平均；(0,) 只用最新读数
+    b_strength: str = "relative"      # 引擎 B 的风险怎么随信号强弱变化：
+                                      # "relative" 信号强弱相对过去 b_strength_window 周的平均水平（平均风险与其他引擎相同）；
+                                      # "absolute" 所有信号都是满分时才是满风险（平均风险明显低于其他引擎）；
+                                      # "off" 每周都缩放到满风险（旧做法）
+    b_strength_window: int = 156      # b_strength="relative" 时取多少周的平均（不足时用已有的全部周）
     hedge_band: tuple = (0.25, 0.50)  # 引擎 D：股票风险占比在这个区间内，保护从 0 线性加到满
     hedge_risk: float = 0.5           # 引擎 D：保护满仓时，VIX 期货和避险资产各占引擎 D 多少单位波动
     buffer: float = 0.2               # 交易缓冲：仓位变化小于原仓位的这个比例时不交易
@@ -124,6 +136,14 @@ class V3Params:
             raise ValueError(f"scale 只能是 dynamic 或 fixed，收到 {self.scale}")
         if self.scale_window < 1:
             raise ValueError("scale_window 至少 1 周")
+        if self.b_signal not in ("data", "proxy"):
+            raise ValueError(f"b_signal 只能是 data 或 proxy，收到 {self.b_signal}")
+        if not self.b_lags or any(int(x) != x or x < 0 for x in self.b_lags):
+            raise ValueError("b_lags 是不小于 0 的整数天数，至少一个")
+        if self.b_strength not in ("relative", "absolute", "off"):
+            raise ValueError(f"b_strength 只能是 relative、absolute 或 off，收到 {self.b_strength}")
+        if self.b_strength_window < 1:
+            raise ValueError("b_strength_window 至少 1 周")
         if self.engine_weights:
             bad = set(self.engine_weights) - set(self.engines)
             if bad:
@@ -262,6 +282,11 @@ def _precompute(R: pd.DataFrame, sig: dict, p: V3Params) -> dict:
     pre["macro"] = pd.DataFrame({"growth": zscore(growth, p.macro_lookbacks),
                                  "inflation": zscore(infl, p.macro_lookbacks),
                                  "liquidity": zscore(liq, p.macro_lookbacks)})
+    # 引擎 B 的真实宏观因子：sig 里给了现成的（如测试）就直接用，否则从 data/cn_macro 计算
+    if "B" in p.engines and p.b_signal == "data":
+        cm = sig.get("cn_macro")
+        pre["cn_macro"] = (cn_macro.factors(R.index, lags=tuple(int(x) for x in p.b_lags)) if cm is None
+                           else cm.reindex(R.index))
     # 引擎 D 的驱动因子
     y10 = sig["yields"]["UST_10Y_YLD"].reindex(R.index)
     drivers = {
@@ -318,13 +343,11 @@ def engine_a(ctx: _Ctx, p: V3Params) -> pd.Series:
     return ctx.unit(w)
 
 
-def engine_b(ctx: _Ctx, p: V3Params) -> pd.Series:
-    assets = [a for a in B_ASSETS if a in ctx.avail]
-    if len([a for a in assets if a in CN_COMM_FUT]) < 8 or "CN_10Y" not in assets:
-        return pd.Series(dtype=float)
+def _b_macro_proxy(ctx: _Ctx, assets) -> pd.Series:
+    """旧做法：用价格代替宏观数据（工业品和中证500 = 增长，能化和农产品 = 通胀，10 年国债期货 = 货币条件）。"""
     m = ctx.pre["macro"].loc[ctx.t]
     if m.isna().any():
-        return pd.Series(dtype=float)
+        return None
     g, infl, liq = m["growth"], m["inflation"], m["liquidity"]
     macro = {}
     for a in assets:
@@ -341,14 +364,76 @@ def engine_b(ctx: _Ctx, p: V3Params) -> pd.Series:
             macro[a] = (liq - g) / 2            # 宽松、增长走弱：做多黄金
         elif a == "CNY":
             macro[a] = (g - liq) / 2            # 增长向上、货币偏紧：人民币升值
-    macro = pd.Series(macro)
+    return pd.Series(macro)
+
+
+def _b_macro_data(ctx: _Ctx, assets) -> pd.Series:
+    """真实宏观数据：G 增长、I 通胀、K 信用、L 资金（正值 = 变松）、S 仓单收缩，都在 ±1 之间。"""
+    f = ctx.pre["cn_macro"].loc[ctx.t]
+    g, infl, k, liq = f["G"], f["I"], f["K"], f["L"]
+    if not np.isfinite([g, infl, k, liq]).all():
+        return None
+    macro = {}
+    for a in assets:
+        sec = SECTORS_CN.get(a)
+        s = f.get("S_" + cn_macro.WARRANT_ASSETS[a], np.nan) if a in cn_macro.WARRANT_ASSETS else np.nan
+        supply = [s] if np.isfinite(s) else []          # 只有沪铜、沪铝、螺纹钢、原油有仓单数据
+        if a in ("CN_EQ", "CN_EQ500"):
+            macro[a] = (g + k + liq - infl) / 4         # 增长、信用向上，资金变松，通胀回落：做多股票
+        elif a in CN_BONDS:
+            macro[a] = (liq - g - infl - k) / 4         # 资金变松，增长、通胀、信用向下：做多国债
+        elif sec == "黑色":
+            macro[a] = np.mean([g, infl, k] + supply)   # 钢材、建材还跟地产和基建的融资
+        elif sec in ("有色", "能化", "农产品"):
+            macro[a] = np.mean([g, infl] + supply)      # 商品跟增长、通胀和可交割库存
+        elif a == "GOLD":
+            macro[a] = (liq - g) / 2                    # 宽松、增长走弱：做多黄金
+        elif a == "CNY":
+            macro[a] = (g - liq) / 2                    # 增长向上、资金偏紧：人民币升值
+    return pd.Series(macro).clip(-1, 1)
+
+
+def _b_assets(avail) -> list:
+    """引擎 B 这一周能交易的资产；国内商品期货不到 8 个或没有 10 年国债期货时引擎 B 不运行（返回空）。"""
+    assets = [a for a in B_ASSETS if a in avail]
+    if len([a for a in assets if a in CN_COMM_FUT]) < 8 or "CN_10Y" not in assets:
+        return []
+    return assets
+
+
+def engine_b(ctx: _Ctx, p: V3Params) -> pd.Series:
+    assets = _b_assets(ctx.avail)
+    if not assets:
+        return pd.Series(dtype=float)
+    macro = _b_macro_data(ctx, assets) if p.b_signal == "data" else _b_macro_proxy(ctx, assets)
+    if macro is None:
+        return pd.Series(dtype=float)
     own = pd.concat([np.sign(ctx.row(ctx.pre["cum"][L], assets)) for L in p.macro_lookbacks], axis=1).mean(axis=1)
     s = (0.5 * macro + 0.5 * own.fillna(0)).clip(-1, 1)
     # 防逆势：4 周内出现反向的极端走势时清零
     z4 = ctx.row(ctx.pre["cum"][4], assets) / (ctx.row(ctx.pre["sd_w"], assets) * 2.0)
     s[((s > 0) & (z4 < -p.breakout_z)) | ((s < 0) & (z4 > p.breakout_z))] = 0.0
     sq = _sqrt_budgets(assets, B_GROUPS)
-    return ctx.unit(s * sq / ctx.sigma[assets])
+    if p.b_strength == "off":
+        return ctx.unit(s * sq / ctx.sigma[assets])
+    # 保留信号强弱：按“所有信号都是满分、方向不变”时的仓位定缩放系数，信号弱时风险按比例变小。
+    # b_strength="relative" 时，run_v3 再除以过去一段时间的平均强度（见 _b_relative）
+    full = ctx.vol(np.sign(s) * sq / ctx.sigma[assets])
+    w = (s * sq / ctx.sigma[assets])[s != 0].dropna()
+    return w / full if full > 0 else w * 0
+
+
+def _b_relative(ctx: _Ctx, w: pd.Series, seen: list, window: int) -> pd.Series:
+    """信号强弱改成相对值：本周强度 ÷ 过去 window 周（含本周）的平均强度。
+
+    强度是保留强弱后的事前波动（所有信号都是满分时为 1）。这样引擎 B 的风险仍随信号强弱变化，
+    但长期平均和其他引擎一样是 1，不会因为信号通常不满分而在等风险合成里被压低。只用当时已知的数据。
+    """
+    if not len(w):
+        return w
+    seen.append(ctx.vol(w))
+    m = float(np.mean(seen[-window:]))
+    return w / m if m > 0 else w
 
 
 def engine_c(ctx: _Ctx, p: V3Params, R: pd.DataFrame) -> pd.Series:
@@ -443,24 +528,32 @@ def run_v3(weekly: pd.DataFrame, sig: dict, p: V3Params = None, start=None, end=
     eng_w_all = {e: {} for e in p.engines}
     next_w = pd.Series(dtype=float)
     exante, rows_k = [], {}      # 每周合并仓位（缩放前）的事前波动；每周的缩放系数
+    b_seen = []                  # 引擎 B 每周的信号强度（事前波动；所有信号都是满分时为 1）
+    b_relative = "B" in p.engines and p.b_strength == "relative"
     started = False
     for i, t in enumerate(dates):
-        if t < first:
+        if t < first and not b_relative:
             continue
         avail = [a for a in tradable if pre["count"].at[t, a] >= p.min_history and np.isfinite(pre["sd_w"].at[t, a])]
-        if len(avail) < 5:
+        if len(avail) < 5 or (t < first and not _b_assets(avail)):
             continue
         sigma = pre["sd_w"].loc[t, avail] * np.sqrt(WEEKS)
         X = R[avail].loc[:t].iloc[-p.window:].values
         C = ewma_corr(X, p.halflife)
         cov = pd.DataFrame(C * np.outer(sigma.values, sigma.values), index=avail, columns=avail)
         ctx = _Ctx(t, set(avail), sigma, cov, pre)
+        if t < first:
+            # 建仓日之前不交易，只记下引擎 B 的信号强度：相对强弱的平均值和建仓日早晚无关
+            _b_relative(ctx, engine_b(ctx, p), b_seen, p.b_strength_window)
+            continue
 
         W = {}
         if "A" in p.engines:
             W["A"] = engine_a(ctx, p)
         if "B" in p.engines:
             W["B"] = engine_b(ctx, p)
+            if p.b_strength == "relative":
+                W["B"] = _b_relative(ctx, W["B"], b_seen, p.b_strength_window)
         if "C" in p.engines:
             W["C"] = engine_c(ctx, p, R)
         h = 0.0

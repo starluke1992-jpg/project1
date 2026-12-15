@@ -33,7 +33,10 @@ def make_v3(T=170, seed=0, late=40):
                            ("USD_CASH", "UST_5Y_YLD", "UST_10Y_YLD", "UST_30Y_YLD")}, index=idx)
     sig = {"carry": carry, "yields": yields,
            "vix": pd.Series(20 + np.cumsum(rng.normal(0, 1, T)), index=idx).clip(lower=9),
-           "dxy_ret": pd.Series(rng.normal(0, 0.01, T), index=idx)}
+           "dxy_ret": pd.Series(rng.normal(0, 0.01, T), index=idx),
+           # 引擎 B 的宏观因子：缓慢变化、在 ±1 之间
+           "cn_macro": pd.DataFrame({k: np.tanh(np.cumsum(rng.normal(0, 0.2, T)))
+                                     for k in ("G", "I", "K", "L", "S_CU", "S_AL", "S_RB", "S_SC")}, index=idx)}
     return weekly, sig
 
 
@@ -108,7 +111,7 @@ def test_buffer_rules():
 
 def test_engines_are_unit_vol(data):
     weekly, sig = data
-    p = V3Params()
+    p = V3Params(b_strength="off")
     ctx, R = make_ctx(weekly, sig, p)
     others = {"A": engine_a(ctx, p), "B": engine_b(ctx, p), "C": engine_c(ctx, p, R)}
     d, h = engine_d(ctx, p, others)
@@ -116,6 +119,85 @@ def test_engines_are_unit_vol(data):
         assert len(w) > 0, name
         assert ctx.vol(w) == pytest.approx(1.0, rel=1e-9), name
     assert 0.0 <= h <= 1.0
+
+
+def test_engine_b_keeps_signal_strength(data):
+    """保留信号强弱：仓位和满风险版本方向相同、只差一个系数；系数 = 实际仓位的波动 ÷ 满分仓位的波动。"""
+    weekly, sig = data
+    ctx, _ = make_ctx(weekly, sig, V3Params())
+    full = engine_b(ctx, V3Params(b_strength="off"))
+    w = engine_b(ctx, V3Params(b_strength="absolute"))
+    assert w.equals(engine_b(ctx, V3Params()))    # relative 的换算在 run_v3 里做
+    assert list(w.index) == list(full.index)
+    k = w / full
+    assert np.allclose(k, k.iloc[0])
+    assert 0 < k.iloc[0] < 1                      # 合成数据里信号不全是满分
+    assert ctx.vol(w) == pytest.approx(k.iloc[0], rel=1e-9)
+    # 宏观分和自身趋势都是 0
+    ctx.pre["cn_macro"] = ctx.pre["cn_macro"] * 0
+    ctx.pre["cum"] = {L: df * 0 for L, df in ctx.pre["cum"].items()}
+    assert len(engine_b(ctx, V3Params())) == 0    # 没有任何信号：空仓，不会被放大到满风险
+
+
+def test_engine_b_relative_strength(data):
+    """相对强弱：本周强度 ÷ 过去 window 周（含本周）的平均强度。"""
+    from risk_parity.v3 import _b_relative
+    weekly, sig = data
+    ctx, _ = make_ctx(weekly, sig, V3Params())
+    w = engine_b(ctx, V3Params(b_strength="absolute"))
+    k = ctx.vol(w)
+    seen = [0.2, 0.6]
+    out = _b_relative(ctx, w, seen, window=2)
+    assert seen == [0.2, 0.6, pytest.approx(k)]
+    assert np.allclose(out, w / ((0.6 + k) / 2))
+    assert _b_relative(ctx, w * 0 + 0, [], window=3).eq(0).all()   # 强度一直是 0：不放大
+    assert len(_b_relative(ctx, w.iloc[:0], seen, window=2)) == 0 and len(seen) == 3
+
+
+def test_v3_b_strength_modes(data):
+    """relative 时引擎 B 的平均风险和满风险版本相近，absolute 时明显更低。"""
+    weekly, sig = data
+    vols = {}
+    for mode in ("relative", "absolute", "off"):
+        r = run_v3(weekly, sig, V3Params(engines=("B",), b_strength=mode))
+        vols[mode] = r.engine_returns["B"].std()      # 引擎 B 单独运行（目标 10%）的实际波动
+    assert vols["absolute"] < 0.8 * vols["relative"]
+    assert vols["relative"] == pytest.approx(vols["off"], rel=0.25)
+
+
+def test_v3_explicit_start_matches_default(data, result):
+    """指定建仓日 = 默认的建仓日时，结果和默认完全相同（引擎 B 的相对强弱也用建仓日之前的历史）。"""
+    weekly, sig = data
+    r = run_v3(weekly, sig, V3Params(), start=result.nav.index[0])
+    pd.testing.assert_series_equal(r.nav, result.nav)
+
+
+def test_engine_b_macro_mapping(data):
+    """真实宏观数据的映射：增长向上做多股票和工业品、做空国债；资金变松做多国债和黄金。"""
+    from risk_parity.v3 import _b_macro_data
+    weekly, sig = data
+    ctx, _ = make_ctx(weekly, sig, V3Params())
+    m = ctx.pre["cn_macro"] = ctx.pre["cn_macro"].copy()
+    assets = sorted(a for a in B_ASSETS if a in ctx.avail)
+    m.loc[ctx.t] = 0.0
+    m.loc[ctx.t, "G"] = 1.0
+    g = _b_macro_data(ctx, assets)
+    assert g["CN_EQ"] == pytest.approx(0.25) and g["CN_10Y"] == pytest.approx(-0.25)
+    assert g["CN_RB"] == pytest.approx(1 / 4)     # 黑色：G、I、K、S 的平均（螺纹钢有仓单）
+    assert g["CN_I"] == pytest.approx(1 / 3)      # 铁矿石没有仓单：G、I、K 的平均
+    assert g["CN_CU"] == pytest.approx(1 / 3) and g["CN_M"] == pytest.approx(1 / 2)
+    assert g["GOLD"] == pytest.approx(-0.5) and g["CNY"] == pytest.approx(0.5)
+    m.loc[ctx.t] = 0.0
+    m.loc[ctx.t, "L"] = 1.0
+    l = _b_macro_data(ctx, assets)
+    assert l["CN_10Y"] == pytest.approx(0.25) and l["CN_EQ"] == pytest.approx(0.25)
+    assert l["GOLD"] == pytest.approx(0.5) and l["CNY"] == pytest.approx(-0.5)
+    m.loc[ctx.t, "S_CU"] = 1.0                    # 沪铜仓单收缩：只影响沪铜
+    s = _b_macro_data(ctx, assets)
+    assert s["CN_CU"] == pytest.approx(1 / 3) and s["CN_AL"] == 0.0
+    m.loc[ctx.t, "K"] = np.nan                    # 缺宏观数据时 B 不运行
+    assert _b_macro_data(ctx, assets) is None
+    assert len(engine_b(ctx, V3Params())) == 0
 
 
 def test_engine_b_only_trades_china(data):
@@ -288,6 +370,16 @@ def test_v3_params_validation():
         V3Params(engine_weights={"C": float("nan")})
     with pytest.raises(ValueError):
         V3Params(engines=("A", "B"), engine_weights={"C": 2})
+    with pytest.raises(ValueError):
+        V3Params(b_signal="macro")
+    with pytest.raises(ValueError):
+        V3Params(b_lags=())
+    with pytest.raises(ValueError):
+        V3Params(b_lags=(0, -30))
+    with pytest.raises(ValueError):
+        V3Params(b_strength=True)
+    with pytest.raises(ValueError):
+        V3Params(b_strength_window=0)
 
 
 def test_cli_engine_weights():
@@ -301,6 +393,16 @@ def test_cli_engine_weights():
     assert _weights_text("ABCD", None) == "等权"
     assert _weights_text("ABCD", {"C": 3.0}) == "1:1:3:1"
     assert _weights_text("C", {"C": 3.0}) == "等权"
+
+
+def test_cli_b_options():
+    import argparse
+    from risk_parity.__main__ import _days
+    assert _days("0,30,60") == (0, 30, 60)
+    assert _days("0") == (0,)
+    for bad in ("", "-5", "x"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            _days(bad)
 
 
 def test_plot_v3_smoke(result, tmp_path):
