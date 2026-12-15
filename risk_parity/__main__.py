@@ -13,6 +13,7 @@
   python -m risk_parity --strategy v3 --attribution         # V3：四个收益引擎 + 等风险合成
   python -m risk_parity --strategy v3 --engines C,D         # V3 只用其中几个引擎
   python -m risk_parity --strategy v3 --scale fixed         # V3 用固定缩放系数（过去 156 周的平均事前波动）
+  python -m risk_parity --strategy v3 --engine-weights C=3  # V3 引擎不等权：C 是其他引擎的 3 倍（占一半）
 """
 import argparse
 import itertools
@@ -33,6 +34,31 @@ def _engines(text: str) -> tuple:
     if not out or set(out) - set("ABCD"):
         raise argparse.ArgumentTypeError("引擎写成用逗号分隔的字母，如 A,B,C,D")
     return out
+
+
+def _engine_weights(text: str) -> dict:
+    out = {}
+    for part in (x.strip() for x in text.split(",")):
+        if not part:
+            continue
+        key, sep, val = part.partition("=")
+        key = key.strip().upper()
+        try:
+            w = float(val)
+        except ValueError:
+            w = float("nan")
+        if not sep or key not in ("A", "B", "C", "D") or not 0 < w < float("inf"):
+            raise argparse.ArgumentTypeError("引擎权重写成 引擎=相对权重，逗号分隔，如 C=3 或 A=1,B=1,C=2,D=1（没写的引擎是 1）")
+        out[key] = w
+    if not out:
+        raise argparse.ArgumentTypeError("引擎权重写成 引擎=相对权重，如 C=3")
+    return out
+
+
+def _weights_text(engines, weights) -> str:
+    """引擎组合的权重写法：等权，或按引擎顺序的相对权重，如 1:1:3:1。"""
+    w = [float((weights or {}).get(e, 1.0)) for e in engines]
+    return "等权" if len(set(w)) == 1 else ":".join(f"{v:g}" for v in w)
 
 
 def _print_compare(res, path):
@@ -58,10 +84,17 @@ def _main_v3(args):
     print("读取数据（第一次运行要下载一千多个期货合约，需要十几分钟；之后用缓存）……", flush=True)
     weekly, sig = load_v3_weekly(args.data_dir, args.refresh, args.cash_rate, args.tl_proxy_mult, args.foreign_lag)
     p = V3Params(target_vol=args.target_vol, halflife=args.halflife, cash_rate=args.cash_rate,
-                 engines=args.engines, buffer=args.buffer, scale=args.scale, scale_window=args.scale_window)
+                 engines=args.engines, engine_weights=args.engine_weights, buffer=args.buffer, scale=args.scale,
+                 scale_window=args.scale_window)
     res = run_v3(weekly, sig, p, start=args.start, end=args.end)
     f2 = lambda v: f"{v:.2f}"
     print(f"{NAMES['v3']}：" + "、".join(ENGINE_NAMES[e] for e in p.engines))
+    if _weights_text(p.engines, p.engine_weights) != "等权":
+        sh = p.engine_shares(p.engines)
+        print("引擎权重：" + "、".join(f"{e} {sh[e]:.0%}" for e in p.engines)
+              + "（只有部分引擎能运行的周，在这几个引擎之间按同样的比例分配）")
+    else:
+        print("引擎权重：等权")
     print("组合缩放：" + ("每周按协方差缩放到目标波动" if p.scale == "dynamic" else
                       f"固定缩放系数（目标波动 ÷ 过去 {p.scale_window} 周事前波动的平均值）"))
     print("绩效：")
@@ -101,19 +134,26 @@ def _main_v3(args):
         print("  最少：" + "，".join(f"{a} {v:+.1f}" for a, v in top["累计贡献"].head(8).items()))
 
     if args.grid:
-        print("\n引擎组合、交易缓冲与缩放方式（同一区间，组合目标波动不变）：")
+        print("\n引擎组合、权重、交易缓冲与缩放方式（同一区间，组合目标波动不变）：")
         rows = []
         combos = [p.engines] + [(e,) for e in p.engines] + [
             tuple(x for x in p.engines if x != e) for e in p.engines] if len(p.engines) > 1 else [p.engines]
         other = "fixed" if p.scale == "dynamic" else "dynamic"
-        specs = ([(c, p.buffer, p.scale) for c in combos]
-                 + [(p.engines, b, p.scale) for b in (0.0, 0.1, 0.3) if b != p.buffer]
-                 + [(p.engines, p.buffer, other)])
-        for eng, buf, scale in specs:
-            r = run_v3(weekly, sig, replace(p, engines=eng, buffer=buf, scale=scale),
+        sub = lambda eng: {e: v for e, v in (p.engine_weights or {}).items() if e in eng} or None
+        specs = ([(c, sub(c), p.buffer, p.scale) for c in combos]
+                 + [(p.engines, p.engine_weights, b, p.scale) for b in (0.0, 0.1, 0.3) if b != p.buffer]
+                 + [(p.engines, p.engine_weights, p.buffer, other)])
+        # 权重的对照：等权时加一行“C 占一半”，不等权时加一行等权
+        if _weights_text(p.engines, p.engine_weights) != "等权":
+            specs.append((p.engines, None, p.buffer, p.scale))
+        elif "C" in p.engines and len(p.engines) > 1:
+            specs.append((p.engines, {"C": float(len(p.engines) - 1)}, p.buffer, p.scale))
+        for eng, wts, buf, scale in specs:
+            r = run_v3(weekly, sig, replace(p, engines=eng, engine_weights=wts, buffer=buf, scale=scale),
                        start=res.nav.index[0], end=args.end)
             s = perf_stats(r)
-            rows.append({"引擎": "".join(eng), "缓冲": buf, "缩放": {"dynamic": "动态", "fixed": "固定"}[scale],
+            rows.append({"引擎": "".join(eng), "权重": _weights_text(eng, wts), "缓冲": buf,
+                         "缩放": {"dynamic": "动态", "fixed": "固定"}[scale],
                          "年化收益%": s["年化收益"] * 100,
                          "年化波动%": s["年化波动"] * 100, "夏普": s["夏普比率"], "最大回撤%": s["最大回撤"] * 100,
                          "年化换手": s["年化换手"], "年化成本%": s["年化交易成本"] * 100})
@@ -152,6 +192,8 @@ def main(argv=None):
                     help="v1 中国四资产风险平价（默认）；v2 全球九资产风险平价 + 趋势跟踪；v3 四个收益引擎的全球宏观组合")
     ap.add_argument("--engines", type=_engines, default=("A", "B", "C", "D"),
                     help="V3：用哪几个引擎，逗号分隔，默认 A,B,C,D")
+    ap.add_argument("--engine-weights", type=_engine_weights,
+                    help="V3：引擎的相对权重，如 C=3（C 是其他引擎的 3 倍，四个引擎时即占一半）；没写的引擎是 1。默认等权")
     ap.add_argument("--buffer", type=float, default=0.2,
                     help="V3：仓位变化小于原仓位的这个比例时不交易（开仓、平仓、反向除外），默认 0.2")
     ap.add_argument("--scale", choices=["dynamic", "fixed"], default="dynamic",
@@ -189,6 +231,8 @@ def main(argv=None):
     ap.add_argument("--compare", help="对比用的净值 CSV（列 date,nav 或 日期,净值）")
     ap.add_argument("--capital", type=float, help="账户规模（元）：按最新目标仓位折算名义金额和期货手数")
     args = ap.parse_args(argv)
+    if args.engine_weights and set(args.engine_weights) - set(args.engines):
+        ap.error("--engine-weights 里的引擎要在 --engines 里")
     if args.strategy == "v3":
         return _main_v3(args)
 

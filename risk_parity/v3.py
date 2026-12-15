@@ -28,6 +28,7 @@
   再用协方差把整体缩放到 16% 的年化目标波动。仓位变化小于原仓位 20% 时不交易（开仓、平仓、反向除外）。
   也可以用固定缩放（scale="fixed"）：缩放系数 = 16% ÷ 过去 156 周合并仓位事前波动的平均值，
   不随单周的协方差变化（引擎之间看起来互相对冲时不会临时加杠杆）。
+  引擎默认等权；engine_weights 可以改成不等权，如 {"C": 3}：C 的权重是其他引擎的 3 倍，即占一半。
   成本按资产类别：股指 2bp、国债和外汇 1bp、商品 3bp、黄金 2bp、VIX 期货 10bp（每单位名义换手）。
 """
 from dataclasses import dataclass, field
@@ -90,6 +91,8 @@ class V3Params:
     target_vol: float = 0.16          # 组合的年化目标波动
     engine_vol: float = 0.10          # 单独回测每个引擎时的目标波动（只影响单个引擎的净值）
     engines: tuple = ENGINES          # 用哪几个引擎
+    engine_weights: dict = None       # 引擎的相对权重，如 {"C": 3}；没写的引擎是 1。默认等权。
+                                      # 每周在能运行的引擎之间按这个比例分配（各引擎先缩放到相同的事前波动）
     halflife: float = 18.0            # 波动、相关性的指数加权半衰期（周）
     window: int = 156                 # 估计相关性最多用多少周
     min_history: int = 52             # 资产至少有多少周数据才交易
@@ -121,6 +124,18 @@ class V3Params:
             raise ValueError(f"scale 只能是 dynamic 或 fixed，收到 {self.scale}")
         if self.scale_window < 1:
             raise ValueError("scale_window 至少 1 周")
+        if self.engine_weights:
+            bad = set(self.engine_weights) - set(self.engines)
+            if bad:
+                raise ValueError(f"engine_weights 里的引擎 {sorted(bad)} 不在 engines {self.engines} 里")
+            if not all(0 < float(v) < np.inf for v in self.engine_weights.values()):
+                raise ValueError("engine_weights 的权重必须大于 0（不用某个引擎时改 engines）")
+
+    def engine_shares(self, engines) -> dict:
+        """这几个引擎各占多少权重（合计 1）：按 engine_weights 的相对大小，没写的引擎是 1。"""
+        w = {e: float((self.engine_weights or {}).get(e, 1.0)) for e in engines}
+        total = sum(w.values())
+        return {e: v / total for e, v in w.items()}
 
 
 @dataclass
@@ -353,7 +368,7 @@ def engine_c(ctx: _Ctx, p: V3Params, R: pd.DataFrame) -> pd.Series:
 
 
 def engine_d(ctx: _Ctx, p: V3Params, others: dict) -> tuple:
-    """返回 (仓位, 尾部保护强度 h)。others：其他引擎的波动 = 1 的仓位，用来判断组合的股票风险。"""
+    """返回 (仓位, 尾部保护强度 h)。others：其他引擎的波动 = 1 的仓位，按引擎权重合起来判断组合的股票风险。"""
     assets = [a for a in D_ASSETS if a in ctx.avail]
     drv = ctx.pre["drivers"].loc[ctx.t]
     if len(assets) < 10 or drv.isna().any():
@@ -366,9 +381,11 @@ def engine_d(ctx: _Ctx, p: V3Params, others: dict) -> tuple:
                 s[a] = val
     sq = _sqrt_budgets(assets, _class_groups(assets))
     d1 = ctx.unit(s * sq / ctx.sigma[assets])
-    # 尾部保护：其他引擎合起来（含上面的传导部分）的股票风险占比
-    pool = [w for w in list(others.values()) + [d1] if len(w)]
-    p0 = pd.concat(pool, axis=1).fillna(0).mean(axis=1)
+    # 尾部保护：其他引擎按组合里的权重合起来（含上面的传导部分）的股票风险占比
+    pool = {e: w for e, w in others.items() if len(w)}
+    pool["D"] = d1
+    share = p.engine_shares(pool)
+    p0 = pd.concat([w * share[e] for e, w in pool.items()], axis=1).fillna(0).sum(axis=1)
     p0 = p0[p0 != 0]
     h = 0.0
     if len(p0):
@@ -454,7 +471,8 @@ def run_v3(weekly: pd.DataFrame, sig: dict, p: V3Params = None, start=None, end=
             continue
         if start is None and not started and len(live) < len(p.engines):
             continue   # 没有指定建仓日时，等所有引擎都能运行再开始
-        raw = pd.concat([w / len(live) for w in live.values()], axis=1).fillna(0).sum(axis=1)
+        share = p.engine_shares(live)
+        raw = pd.concat([w * share[e] for e, w in live.items()], axis=1).fillna(0).sum(axis=1)
         v = ctx.vol(raw)
         if v <= 0:
             continue
@@ -475,7 +493,7 @@ def run_v3(weekly: pd.DataFrame, sig: dict, p: V3Params = None, start=None, end=
             turnover[t1], cost[t1] = float(dw.abs().sum()), c
             ec = {}
             for e, w in live.items():
-                pos = w * k / len(live)
+                pos = w * k * share[e]
                 ec[e] = float((pos * r1.reindex(pos.index).fillna(0)).sum())
                 eng_w_all[e][t1] = pos
             ec["缓冲偏差"] = float(contrib.sum()) - sum(ec.values())

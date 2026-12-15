@@ -240,6 +240,37 @@ def test_v3_fixed_scale(data):
     assert not np.allclose(fix.scale.values, dyn.scale.values)
 
 
+def test_v3_engine_weights(data, result, monkeypatch):
+    weekly, sig = data
+    # 全部写 1 就是等权
+    ones = run_v3(weekly, sig, V3Params(engine_weights={"A": 1, "B": 1, "C": 1, "D": 1}))
+    pd.testing.assert_frame_equal(ones.weights, result.weights)
+    # 只看相对大小
+    c3 = run_v3(weekly, sig, V3Params(engine_weights={"C": 3}))
+    c6 = run_v3(weekly, sig, V3Params(engine_weights={"A": 2, "B": 2, "C": 6, "D": 2}))
+    pd.testing.assert_frame_equal(c3.weights, c6.weights)
+    assert not np.allclose(c3.weights.reindex_like(result.weights).fillna(0).values, result.weights.values)
+    # 各引擎都是事前波动 1 的仓位，C 的权重是 3，等于把 C 的仓位放大 3 倍再等权合成（尾部保护看到的组合也一样）
+    from risk_parity import v3
+    orig = v3.engine_c
+    monkeypatch.setattr(v3, "engine_c", lambda ctx, p, R: orig(ctx, p, R) * 3)
+    big_c = run_v3(weekly, sig, V3Params())
+    pd.testing.assert_frame_equal(c3.weights, big_c.weights)
+    pd.testing.assert_series_equal(c3.hedge_state, big_c.hedge_state)
+    # 引擎贡献仍然加总等于组合
+    assert np.allclose(c3.engine_contrib.sum(axis=1), c3.contrib.sum(axis=1))
+
+
+def test_engine_d_hedge_uses_engine_weights(data):
+    weekly, sig = data
+    ctx, _ = make_ctx(weekly, sig, V3Params())
+    eq = [a for a in ctx.avail if CLASSES_V3[a] == "股票"]
+    others = {"C": ctx.unit(pd.Series(1.0, index=eq) / ctx.sigma[eq])}       # C 全是股票多头
+    _, h_more = engine_d(ctx, V3Params(engine_weights={"C": 5}), others)
+    _, h_less = engine_d(ctx, V3Params(engine_weights={"D": 5}), others)
+    assert h_more >= h_less and h_more > 0
+
+
 def test_v3_params_validation():
     with pytest.raises(ValueError):
         V3Params(engines=("A", "X"))
@@ -249,6 +280,27 @@ def test_v3_params_validation():
         V3Params(scale="static")
     with pytest.raises(ValueError):
         V3Params(scale="fixed", scale_window=0)
+    with pytest.raises(ValueError):
+        V3Params(engine_weights={"E": 1})
+    with pytest.raises(ValueError):
+        V3Params(engine_weights={"C": 0})
+    with pytest.raises(ValueError):
+        V3Params(engine_weights={"C": float("nan")})
+    with pytest.raises(ValueError):
+        V3Params(engines=("A", "B"), engine_weights={"C": 2})
+
+
+def test_cli_engine_weights():
+    import argparse
+    from risk_parity.__main__ import _engine_weights, _weights_text
+    assert _engine_weights("c=3") == {"C": 3.0}
+    assert _engine_weights("A=1, B=0.5,C=2") == {"A": 1.0, "B": 0.5, "C": 2.0}
+    for bad in ("C", "C=0", "E=1", "C=x", ""):
+        with pytest.raises(argparse.ArgumentTypeError):
+            _engine_weights(bad)
+    assert _weights_text("ABCD", None) == "等权"
+    assert _weights_text("ABCD", {"C": 3.0}) == "1:1:3:1"
+    assert _weights_text("C", {"C": 3.0}) == "等权"
 
 
 def test_plot_v3_smoke(result, tmp_path):
