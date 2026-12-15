@@ -41,7 +41,7 @@ def main(argv=None):
     ap.add_argument("--strategy", choices=["v1", "v2"], default="v1",
                     help="v1 中国四资产风险平价（默认）；v2 全球九资产风险平价 + 趋势跟踪")
     ap.add_argument("--trend-weight", type=float,
-                    help="趋势部分的权重（0~1）：组合 = (1−θ)×风险平价 + θ×趋势。默认 V1 为 0，V2 为 0.5")
+                    help="趋势部分的权重（0~1）：组合 = (1−θ)×风险平价 + θ×趋势。默认 V1 为 0，V2 为 0.25")
     ap.add_argument("--trend-lookbacks", type=_lookbacks, default=(4, 13, 26, 52),
                     help="趋势信号的回看期（周），逗号分隔，默认 4,13,26,52")
     ap.add_argument("--foreign-lag", type=int, default=1,

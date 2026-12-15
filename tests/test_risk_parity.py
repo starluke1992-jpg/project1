@@ -250,7 +250,7 @@ def test_class_budgets():
 
 
 def test_params_defaults_and_validation():
-    assert Params().trend_weight == 0.0 and Params(strategy="v2").trend_weight == 0.5
+    assert Params().trend_weight == 0.0 and Params(strategy="v2").trend_weight == 0.25
     assert Params(strategy="v2", trend_weight=0.0).trend_weight == 0.0
     assert np.allclose(Params().risk_budgets(), 0.25)
     with pytest.raises(ValueError):

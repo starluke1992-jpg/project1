@@ -27,6 +27,8 @@ LABELS_V2 = {"CN_EQ": "A股", "US_EQ": "美股", "JP_EQ": "日股", "IN_EQ": "�
 BOND_COLUMNS = {"30y": "CN_30Y", "10y": "CN_10Y"}
 US_BOND_COLUMNS = {"30y": "US_30Y", "10y": "US_10Y"}
 WEEKS = 52
+# V2 趋势部分的默认权重。对照实盘净值，在 0 / 0.25 / 0.5 / 0.75 / 1 里跟踪效果最好的一档（见 README）
+V2_TREND_WEIGHT = 0.25
 EWMA_HALFLIVES = 8  # 指数加权时最多回看 8 个半衰期（更早的数据权重合计不到 0.4%）
 
 
@@ -54,14 +56,14 @@ class Params:
     cash_rate: float = 0.016        # 年化现金利率
     bond: str = "30y"               # "30y" 30年国债期货（V2 的美债用 TLT）；"10y" 10年国债期货（V2 的美债用 IEF）
     strategy: str = "v1"            # "v1" 中国四资产；"v2" 全球九资产 + 趋势跟踪
-    trend_weight: float = None      # 趋势部分的权重（0 ~ 1）；默认 V1 为 0，V2 为 0.5
+    trend_weight: float = None      # 趋势部分的权重（0 ~ 1）；默认 V1 为 0，V2 为 0.25（V2_TREND_WEIGHT）
     trend_lookbacks: tuple = (4, 13, 26, 52)  # 趋势信号的回看期（周）
 
     def __post_init__(self):
         if self.strategy not in STRATEGIES:
             raise ValueError(f"未知的 strategy：{self.strategy}")
         if self.trend_weight is None:
-            self.trend_weight = 0.5 if self.strategy == "v2" else 0.0
+            self.trend_weight = V2_TREND_WEIGHT if self.strategy == "v2" else 0.0
         if not 0.0 <= self.trend_weight <= 1.0:
             raise ValueError("trend_weight 应在 0 ~ 1 之间")
         if self.budgets is not None and len(self.budgets) != len(self.assets):
