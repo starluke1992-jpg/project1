@@ -117,6 +117,7 @@ class BacktestResult:
     cost: pd.Series           # 每周成本
     next_weights: pd.Series   # 用截至最后一周的数据算出的下一周目标仓位
     params: Params
+    asset_returns: pd.DataFrame = None  # 回测各周各资产的超额收益（未加杠杆）
 
 
 def asset_returns(weekly: pd.DataFrame, bond: str = "30y") -> pd.DataFrame:
@@ -163,4 +164,4 @@ def run_backtest(weekly: pd.DataFrame, p: Params = None, start=None, end=None) -
     returns = (excess + p.cash_rate / WEEKS).rename("return")
     nav = pd.concat([pd.Series([1.0], index=[R.index[first - 1]]), (1 + returns).cumprod()]).rename("nav")
     next_w = pd.Series(target_weights(R.iloc[max(0, len(R) - lb):], p), index=ASSETS, name="next_weights")
-    return BacktestResult(nav, returns, excess, weights, contrib, turnover, cost, next_w, p)
+    return BacktestResult(nav, returns, excess, weights, contrib, turnover, cost, next_w, p, R.iloc[first:].copy())

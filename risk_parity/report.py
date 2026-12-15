@@ -52,13 +52,61 @@ def calendar_returns(res: BacktestResult) -> pd.Series:
 
 
 def yearly_table(res: BacktestResult) -> pd.DataFrame:
-    """每年：收益、平均名义仓位、各资产收益贡献（周度贡献加总，百分点）。"""
+    """每年：收益（%）和各资产的平均名义仓位（倍）。各资产贡献了多少收益见 attribution()。"""
     y = res.weights.index.year
     w = res.weights.groupby(y).mean().rename(columns=lambda c: f"仓位·{LABELS[c]}")
-    c = (res.contrib.groupby(y).sum() * 100).rename(columns=lambda c: f"贡献·{LABELS[c]}")
-    out = pd.concat([calendar_returns(res) * 100, w, c], axis=1)
+    out = pd.concat([calendar_returns(res) * 100, w], axis=1)
     out.index.name = "年份"
     return out.rename(columns={"收益": "收益%"})
+
+
+def attribution(res: BacktestResult):
+    """按净值加权的收益归因，各项加起来正好等于总收益。
+
+    每周把组合收益拆成：各资产（仓位 × 该资产超额收益）、现金收益、−交易成本，
+    每一项乘以上周末净值，就是这一项这周赚的钱（以期初 1 元计）。
+
+    返回 (汇总表, 逐年表)：
+    - 汇总表：累计贡献（百分点，以期初 1 元计，各项加总 = 总收益）、占总收益、平均仓位、
+      资产本身的年化超额收益（未加杠杆）、实际风险占比（周度贡献对组合波动的分解），
+      以及累计贡献里“按平均仓位持有”和“仓位变动”各占多少
+    - 逐年表：每年各项赚的钱 ÷ 年初净值（%），加总 = 当年收益
+    """
+    names = [LABELS[a] for a in ASSETS]
+    contrib = res.contrib[list(ASSETS)]
+    comp = contrib.rename(columns=LABELS)
+    comp["现金"] = res.params.cash_rate / WEEKS
+    comp["成本"] = -res.cost
+    nav_prev = res.nav.shift(1).reindex(comp.index)
+    pnl = comp.mul(nav_prev, axis=0)
+    total = res.nav.iloc[-1] - 1
+
+    R = res.asset_returns[list(ASSETS)]
+    gross = contrib.sum(axis=1)
+    static = (R * res.weights.mean()).mul(nav_prev, axis=0).sum()
+    rows = {}
+    for a, nm in zip(ASSETS, names):
+        rows[nm] = {
+            "累计贡献": pnl[nm].sum() * 100,
+            "占总收益%": pnl[nm].sum() / total * 100 if total else np.nan,
+            "平均仓位(倍)": res.weights[a].mean(),
+            "资产年化超额%": ((1 + R[a]).prod() ** (WEEKS / len(R)) - 1) * 100,
+            "风险占比%": np.cov(contrib[a], gross)[0, 1] / gross.var() * 100,
+            "其中·按平均仓位": static[a] * 100,
+            "其中·仓位变动": (pnl[nm].sum() - static[a]) * 100,
+        }
+    for nm, label in (("现金", "现金收益"), ("成本", "交易成本")):
+        rows[label] = {"累计贡献": pnl[nm].sum() * 100, "占总收益%": pnl[nm].sum() / total * 100 if total else np.nan}
+    rows["合计"] = {"累计贡献": total * 100, "占总收益%": 100.0, "风险占比%": 100.0}
+    summary = pd.DataFrame(rows).T[["累计贡献", "占总收益%", "平均仓位(倍)", "资产年化超额%", "风险占比%",
+                                    "其中·按平均仓位", "其中·仓位变动"]]
+    summary.index.name = "项目"
+
+    y = comp.index.year
+    yearly = pnl.groupby(y).sum().div(nav_prev.groupby(y).first(), axis=0) * 100
+    yearly["合计"] = yearly.sum(axis=1)
+    yearly.index.name = "年份"
+    return summary, yearly
 
 
 def load_nav_csv(path) -> pd.Series:

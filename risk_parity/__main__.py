@@ -4,6 +4,7 @@
   python -m risk_parity --start 2022-07-15 --plot v1.png    # 指定建仓日并画图
   python -m risk_parity --bond 10y --halflife 26            # 换成10年国债期货、半衰期26周
   python -m risk_parity --cov window                        # 改回 52 周等权窗口的协方差
+  python -m risk_parity --attribution                       # 收益归因：各资产贡献了多少收益
   python -m risk_parity --grid                              # 参数稳健性表
   python -m risk_parity --compare my_nav.csv                # 与任意净值序列（date,nav）对比
   python -m risk_parity --capital 5000000                   # 按最新目标仓位折算名义金额和期货手数
@@ -16,7 +17,8 @@ import pandas as pd
 
 from .data import DEFAULT_CACHE, EXTRA, load_series, load_weekly
 from .engine import LABELS, Params, run_backtest
-from .report import compare_nav, format_stats, load_nav_csv, perf_stats, position_sizing, yearly_table
+from .report import (attribution, compare_nav, format_stats, load_nav_csv, perf_stats, position_sizing,
+                     yearly_table)
 
 
 def main(argv=None):
@@ -40,6 +42,7 @@ def main(argv=None):
     ap.add_argument("--refresh", action="store_true", help="重新下载行情（否则用缓存）")
     ap.add_argument("--out", help="把每周的收益、仓位写到这个 CSV")
     ap.add_argument("--plot", help="输出图片路径，如 v1.png")
+    ap.add_argument("--attribution", action="store_true", help="收益归因：各资产贡献了多少收益（累计和逐年）")
     ap.add_argument("--grid", action="store_true", help="打印参数稳健性表")
     ap.add_argument("--compare", help="对比用的净值 CSV（列 date,nav 或 日期,净值）")
     ap.add_argument("--capital", type=float, help="账户规模（元）：按最新目标仓位折算名义金额和期货手数")
@@ -53,11 +56,18 @@ def main(argv=None):
 
     print("绩效：")
     print(format_stats(perf_stats(res)))
-    print("\n逐年（收益%；平均名义仓位，倍；各资产收益贡献，百分点）：")
+    print("\n逐年（收益%；平均名义仓位，倍）：")
     print(yearly_table(res).to_string(float_format=lambda v: f"{v:.2f}"))
     print(f"\n下一周目标仓位（用截至 {res.weights.index[-1]:%Y-%m-%d} 的数据）：")
     print("  " + "，".join(f"{LABELS[a]} {w:.2f} 倍" for a, w in res.next_weights.items())
           + f"；总杠杆 {res.next_weights.abs().sum():.2f} 倍")
+
+    if args.attribution:
+        summary, yearly = attribution(res)
+        print("\n收益归因（每周各项收益 × 上周末净值，以期初 1 元计；累计贡献单位为百分点，各项加总 = 总收益）：")
+        print(summary.to_string(float_format=lambda v: f"{v:.2f}", na_rep=""))
+        print("\n逐年归因（各项当年赚的钱 ÷ 年初净值，%；加总 = 当年收益）：")
+        print(yearly.to_string(float_format=lambda v: f"{v:+.2f}"))
 
     if args.grid:
         print("\n参数稳健性（同一区间）：")

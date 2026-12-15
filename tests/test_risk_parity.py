@@ -7,7 +7,8 @@ import pytest
 from risk_parity import Params, erc_weights, risk_contributions, run_backtest, target_weights
 from risk_parity.engine import estimate_cov, ewma_cov
 from risk_parity.data import daily_excess_returns, parse_sina, parse_yahoo, weekly_returns
-from risk_parity.report import compare_nav, load_nav_csv, perf_stats
+from risk_parity.engine import ASSETS, LABELS
+from risk_parity.report import attribution, calendar_returns, compare_nav, load_nav_csv, perf_stats
 
 
 def random_cov(n, seed):
@@ -195,3 +196,25 @@ def test_compare_and_stats(tmp_path):
     assert np.allclose(hy["差值（对比−策略）"], 0, atol=1e-9)
     s = perf_stats(res)
     assert s["最大回撤"] <= 0 and s["平均总杠杆"] > 0
+
+
+@pytest.mark.parametrize("method", ["ewma", "window"])
+def test_attribution_adds_up(method):
+    weekly = make_weekly(260)
+    res = run_backtest(weekly, Params(cov_method=method, cost_bps=5))
+    summary, yearly = attribution(res)
+    total = (res.nav.iloc[-1] - 1) * 100
+    # 各项（四类资产 + 现金 − 成本）加总正好等于总收益
+    assert np.isclose(summary.drop(index="合计")["累计贡献"].sum(), total)
+    assert np.isclose(summary.loc["合计", "累计贡献"], total)
+    # 逐年：各项加总等于当年收益（复利口径）
+    assert np.allclose(yearly.drop(columns="合计").sum(axis=1), yearly["合计"])
+    assert np.allclose(yearly["合计"].values, calendar_returns(res).values * 100)
+    # 逐年各项按年初净值加权后，再加回去等于累计贡献
+    start_nav = res.nav.shift(1).reindex(res.returns.index).groupby(res.returns.index.year).first()
+    assets = summary.loc[[LABELS[a] for a in ASSETS]]
+    for a in ASSETS:
+        assert np.isclose((yearly[LABELS[a]] * start_nav).sum(), assets.loc[LABELS[a], "累计贡献"])
+    assert np.isclose(assets["风险占比%"].sum(), 100)
+    assert np.allclose(assets["其中·按平均仓位"] + assets["其中·仓位变动"], assets["累计贡献"])
+    assert (summary.loc["交易成本", "累计贡献"] < 0) and (summary.loc["现金收益", "累计贡献"] > 0)
