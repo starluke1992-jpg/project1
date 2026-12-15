@@ -153,6 +153,17 @@ def test_parse_yahoo():
     assert list(s) == [3.4, 3.5]
 
 
+def test_parse_yahoo_summer_time():
+    # 外汇日线的时间戳是伦敦零点：夏天是前一天 23:00 UTC，meta 里的 gmtoffset 却是冬令时的 0
+    raw = json.dumps({"chart": {"result": [{
+        "meta": {"gmtoffset": 0, "exchangeTimezoneName": "Europe/London"},
+        "timestamp": [1719788400, 1719874800, 1704153600],  # 2024-07-01、07-02（夏令时）、2024-01-02 伦敦零点
+        "indicators": {"quote": [{"close": [1.07, 1.08, 1.10]}]},
+    }]}}).encode()
+    s = parse_yahoo(raw)
+    assert list(s.index) == [pd.Timestamp("2024-01-02"), pd.Timestamp("2024-07-01"), pd.Timestamp("2024-07-02")]
+
+
 def test_parse_sina():
     raw = ('/*<script>location.href="//sina.com";</script>*/\nvar _TL0=(['
            '{"d":"2024-01-02","o":"110","h":"111","l":"109","c":"110.5","v":"1"},'

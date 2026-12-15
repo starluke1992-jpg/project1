@@ -1,0 +1,568 @@
+"""V3：四个收益引擎 + 等风险合成 + 目标波动（按同一作者 2026 年底长文描述的框架实现）。
+
+长文把组合分成三层，但没有公开信号构造、参数、权重公式和尾部保护的触发条件。这里每一部分都用
+文献里的常用做法实现，参数取常用值，没有对照任何净值做调整：
+
+引擎 A · 跨资产动量与期限结构
+  海外股指、美国国债、外汇、海外商品和黄金，股票、债券、外汇、商品（含黄金）四个板块风险均衡。
+  三类信号各自缩放到相同波动后合成：多周期时间序列动量（4 / 13 / 26 / 52 周各一个子模块，
+  各自先缩放到波动 1）占 1/2，板块内的截面动量（过去 52 周、去掉最近 4 周）占 1/4，
+  国内商品期货的展期收益（期限结构；只有国内期货拿得到）占 1/4。
+引擎 B · 中国宏观
+  只交易国内资产：沪深300、中证500、2/5/10/30 年国债期货、21 个商品期货、黄金、人民币。
+  拿不到宏观数据（信贷脉冲、PMI 等），用市场价格代替：工业品和中证500 的走势代表增长，
+  能化和农产品代表通胀，10 年国债期货代表货币条件。增长、通胀向上做多股票和商品、做空债券，
+  反之相反（同一作者 2025 年初文章的思路）；再和各资产自己的趋势各占一半。
+  板块之间风险均衡；某个资产 4 周内出现反向的极端行情（超过 2 倍标准差）时，这个仓位清零。
+引擎 C · 跨区风险平价
+  V2 的风险平价部分：A股、美股、日股、印度股、中美长债、国内商品篮子、全球商品、黄金，
+  四类资产风险预算各 25%，等风险贡献。国内商品篮子穿透到各个期货合约，和其他引擎的仓位合并。
+引擎 D · 宏观传导与尾部保护
+  1）用“驱动市场”的走势交易“被驱动的市场”：美元、美债收益率、原油、基本金属、VIX 的 13 / 26 周走势
+     按固定的经济关系（比如美元走强 → 做空商品，收益率上行、VIX 上升 → 做空股票）决定仓位方向；
+  2）状态依存的尾部保护：其他引擎合起来的仓位里，股票的风险占比超过 25% 时开始买入保护
+     （VIX 期货 + 美债、黄金、日元），到 50% 时满仓，回落后自动撤出。
+
+组合层
+  四个引擎各自缩放到相同的事前波动，等权（等风险）相加；同一资产在不同引擎的仓位先合并成净仓位；
+  再用协方差把整体缩放到 16% 的年化目标波动。仓位变化小于原仓位 20% 时不交易（开仓、平仓、反向除外）。
+  成本按资产类别：股指 2bp、国债和外汇 1bp、商品 3bp、黄金 2bp、VIX 期货 10bp（每单位名义换手）。
+"""
+from dataclasses import dataclass, field
+
+import numpy as np
+import pandas as pd
+
+from .engine import WEEKS, Params, target_positions
+from .v3_data import CLASSES_V3, LABELS_V3, SECTORS_CN, SINA_FUT
+
+ENGINES = ("A", "B", "C", "D")
+ENGINE_NAMES = {"A": "A 动量与期限结构", "B": "B 中国宏观", "C": "C 跨区风险平价", "D": "D 宏观传导与尾部保护"}
+CLASS_ORDER_V3 = ("股票", "债券", "商品", "黄金", "外汇", "波动率")
+COST_BPS = {"股票": 2.0, "债券": 1.0, "外汇": 1.0, "商品": 3.0, "黄金": 2.0, "波动率": 10.0}
+
+CN_COMM_FUT = tuple(k for k, v in SINA_FUT.items() if v[1] == "商品")
+CN_BONDS = ("CN_2Y", "CN_5Y", "CN_10Y", "CN_30Y")
+GLOBAL_EQ = ("US_EQ", "US_TECH", "US_SMALL", "EU_EQ", "UK_EQ", "JP_EQ", "HK_EQ", "KR_EQ", "TW_EQ", "AU_EQ",
+             "IN_EQ", "CA_EQ")
+US_BONDS = ("US_2Y", "US_5Y", "US_10Y", "US_30Y")
+FX = ("EUR", "GBP", "AUD", "NZD", "JPY", "CAD", "CHF", "CNY")
+GL_COMM = ("WTI", "BRENT", "NATGAS", "GASOLINE", "BASE_METALS", "COPPER", "SILVER", "PLATINUM", "CORN", "WHEAT",
+           "SOYBEAN", "SUGAR")
+
+# 引擎 A 的趋势和截面动量只交易海外市场（长文：A 是全球期货，B 是本土在岸市场）；
+# 展期收益部分用国内商品期货，因为只有它们拿得到期限结构
+A_ASSETS = GLOBAL_EQ + US_BONDS + FX + GL_COMM + ("GL_GOLD",)
+A_GROUPS = {"股票": GLOBAL_EQ, "债券": US_BONDS, "外汇": FX, "商品": GL_COMM + ("GL_GOLD",)}   # 黄金归入商品板块
+B_ASSETS = ("CN_EQ", "CN_EQ500") + CN_BONDS + CN_COMM_FUT + ("GOLD", "CNY")
+C_MAP = {"CN_EQ": "CN_EQ", "US_EQ": "US_EQ", "JP_EQ": "JP_EQ", "IN_EQ": "IN_EQ", "CN_30Y": "BOND",
+         "US_30Y": "US_BOND", "CN_COMM": "CN_COMM", "GL_COMM": "GL_COMM", "GOLD": "GOLD"}   # V3 名称 → V2 名称
+HEDGE_SAFE = ("US_10Y", "GL_GOLD", "JPY")
+
+# 引擎 D 的“宏观传导”：被驱动的一组资产 ← [(驱动因子, 方向)]
+TRANSMISSION = {
+    ("US_EQ", "US_TECH", "US_SMALL", "EU_EQ", "UK_EQ", "JP_EQ", "CA_EQ", "AU_EQ"):
+        [("metals", 1), ("rates", -1), ("vix", -1)],
+    ("HK_EQ", "KR_EQ", "TW_EQ", "IN_EQ"): [("metals", 1), ("usd", -1), ("vix", -1)],
+    US_BONDS: [("oil", -1), ("metals", -1), ("vix", 1)],
+    ("AUD", "CAD", "NZD"): [("metals", 1), ("oil", 1), ("vix", -1)],
+    ("JPY", "CHF"): [("vix", 1), ("rates", -1)],
+    ("EUR", "GBP"): [("rates", -1), ("metals", 1)],
+    ("WTI", "BRENT", "GASOLINE", "NATGAS"): [("usd", -1), ("metals", 1)],
+    ("COPPER", "BASE_METALS", "SILVER", "PLATINUM"): [("usd", -1), ("oil", 1), ("vix", -1)],
+    ("CORN", "WHEAT", "SOYBEAN", "SUGAR"): [("usd", -1), ("oil", 1)],
+    ("GL_GOLD",): [("usd", -1), ("rates", -1), ("vix", 1)],
+}
+D_ASSETS = tuple(a for grp in TRANSMISSION for a in grp)
+
+# 引擎 B 的分组：组之间风险均衡
+B_GROUPS = {"股票": ("CN_EQ", "CN_EQ500"), "国债": CN_BONDS,
+            **{sec: tuple(k for k in CN_COMM_FUT if SECTORS_CN[k] == sec) for sec in ("黑色", "有色", "能化", "农产品")},
+            "黄金与汇率": ("GOLD", "CNY")}
+GROWTH_BASKET = tuple(k for k in CN_COMM_FUT if SECTORS_CN[k] in ("黑色", "有色") and k != "CN_AG") + ("CN_EQ500",)
+INFLATION_BASKET = tuple(k for k in CN_COMM_FUT if SECTORS_CN[k] in ("能化", "农产品"))
+
+
+@dataclass
+class V3Params:
+    target_vol: float = 0.16          # 组合的年化目标波动
+    engine_vol: float = 0.10          # 单独回测每个引擎时的目标波动（只影响单个引擎的净值）
+    engines: tuple = ENGINES          # 用哪几个引擎
+    halflife: float = 18.0            # 波动、相关性的指数加权半衰期（周）
+    window: int = 156                 # 估计相关性最多用多少周
+    min_history: int = 52             # 资产至少有多少周数据才交易
+    trend_lookbacks: tuple = (4, 13, 26, 52)
+    xs_lookback: int = 52
+    xs_skip: int = 4
+    macro_lookbacks: tuple = (13, 26)
+    vix_lookbacks: tuple = (4, 13)
+    breakout_z: float = 2.0           # 引擎 B：4 周反向走势超过几倍标准差时清零
+    hedge_band: tuple = (0.25, 0.50)  # 引擎 D：股票风险占比在这个区间内，保护从 0 线性加到满
+    hedge_risk: float = 0.5           # 引擎 D：保护满仓时，VIX 期货和避险资产各占引擎 D 多少单位波动
+    buffer: float = 0.2               # 交易缓冲：仓位变化小于原仓位的这个比例时不交易
+    cost_bps: dict = field(default_factory=lambda: dict(COST_BPS))
+    cash_rate: float = 0.016          # 人民币现金利率
+    bond: str = "30y"                 # 只为和 V1 / V2 的报表兼容
+    strategy: str = "v3"
+
+    def __post_init__(self):
+        bad = set(self.engines) - set(ENGINES)
+        if bad or not self.engines:
+            raise ValueError(f"engines 只能从 {ENGINES} 里选，收到 {self.engines}")
+        lo, hi = self.hedge_band
+        if not 0 <= lo < hi:
+            raise ValueError("hedge_band 应满足 0 ≤ 下限 < 上限")
+
+
+@dataclass
+class V3Result:
+    nav: pd.Series
+    returns: pd.Series
+    excess: pd.Series
+    weights: pd.DataFrame             # 每周持有的净仓位（四个引擎合并、缓冲之后）
+    contrib: pd.DataFrame             # 各资产每周的收益贡献
+    turnover: pd.Series
+    cost: pd.Series
+    next_weights: pd.Series
+    params: V3Params
+    asset_returns: pd.DataFrame
+    engine_contrib: pd.DataFrame      # 组合里各引擎每周贡献的收益（另有一列“缓冲偏差”）
+    engine_returns: pd.DataFrame      # 各引擎单独按 engine_vol 运行的周度超额收益（扣各自的成本）
+    engine_weights: dict              # 各引擎在组合里的目标仓位（缩放之后、缓冲之前）
+    hedge_state: pd.Series            # 引擎 D 尾部保护的强度（0 ~ 1）
+    trend_weights: pd.DataFrame = None
+
+    @property
+    def assets(self) -> tuple:
+        return tuple(self.weights.columns)
+
+    @property
+    def labels(self) -> dict:
+        return LABELS_V3
+
+
+# ---------------------------------------------------------------- 风险模型
+
+def ewma_corr(X: np.ndarray, halflife: float) -> np.ndarray:
+    """指数加权相关系数矩阵，允许缺失值（每一对资产只用两者都有数据的那几周），结果修正为半正定。"""
+    T, N = X.shape
+    w = (0.5 ** (1.0 / halflife)) ** np.arange(T - 1, -1, -1)
+    M = np.isfinite(X).astype(float)
+    Xf = np.where(M > 0, X, 0.0)
+    wm = w[:, None] * M
+    mu = (wm * Xf).sum(0) / np.maximum(wm.sum(0), 1e-300)
+    A = (Xf - mu) * M * np.sqrt(w)[:, None]
+    cov = A.T @ A
+    pair_var = (A * A).T @ M          # [i, j]：只在 j 也有数据的周里，i 的加权方差
+    denom = np.sqrt(pair_var * pair_var.T)
+    C = np.divide(cov, denom, out=np.zeros_like(cov), where=denom > 0)
+    np.fill_diagonal(C, 1.0)
+    vals, vecs = np.linalg.eigh((C + C.T) / 2)
+    C = (vecs * np.clip(vals, 1e-6, None)) @ vecs.T
+    d = np.sqrt(np.diag(C))
+    return C / np.outer(d, d)
+
+
+class _Ctx:
+    """某一周（调仓日）可用的数据：可交易的资产、年化波动、协方差、各种预先算好的信号。"""
+
+    def __init__(self, t, avail, sigma, cov, pre):
+        self.t, self.avail, self.sigma, self.cov, self.pre = t, avail, sigma, cov, pre
+
+    def row(self, df, assets):
+        return df.loc[self.t].reindex(list(assets))
+
+    def unit(self, w: pd.Series) -> pd.Series:
+        """缩放到事前年化波动 = 1；全是 0 时原样返回。"""
+        w = w[w != 0].dropna()
+        if w.empty:
+            return w
+        S = self.cov.loc[w.index, w.index].values
+        v = float(w.values @ S @ w.values)
+        return w / np.sqrt(v) if v > 0 else w * 0
+
+    def vol(self, w: pd.Series) -> float:
+        w = w[w != 0].dropna()
+        if w.empty:
+            return 0.0
+        return float(np.sqrt(w.values @ self.cov.loc[w.index, w.index].values @ w.values))
+
+
+def _sqrt_budgets(assets, groups: dict) -> pd.Series:
+    """组间等分、组内等分的风险预算，返回 √b（仓位 = 信号 × √b ÷ 波动）。"""
+    present = {g: [a for a in members if a in assets] for g, members in groups.items()}
+    present = {g: m for g, m in present.items() if m}
+    b = {a: 1.0 / len(present) / len(m) for m in present.values() for a in m}
+    return np.sqrt(pd.Series(b))
+
+
+def _class_groups(assets) -> dict:
+    out = {}
+    for a in assets:
+        out.setdefault(CLASSES_V3[a], []).append(a)
+    return out
+
+
+def _clip_z(x):
+    return np.clip(x, -2.0, 2.0) / 2.0
+
+
+# ---------------------------------------------------------------- 预先计算的信号
+
+def _precompute(R: pd.DataFrame, sig: dict, p: V3Params) -> dict:
+    lr = np.log1p(R)
+    L_all = sorted(set(p.trend_lookbacks) | set(p.macro_lookbacks) | {4, p.xs_lookback, p.xs_skip})
+    cum = {L: np.expm1(lr.rolling(L, min_periods=L).sum()) for L in L_all}
+    sd_w = R.ewm(halflife=p.halflife, min_periods=26, ignore_na=True).std()      # 周度波动
+    count = R.notna().cumsum()
+    pre = {"cum": cum, "sd_w": sd_w, "count": count}
+
+    # 截面动量：过去 xs_lookback 周、去掉最近 xs_skip 周的累计收益，除以年化波动
+    mom = np.expm1(lr.rolling(p.xs_lookback - p.xs_skip, min_periods=p.xs_lookback - p.xs_skip).sum()
+                   .shift(p.xs_skip))
+    pre["xs"] = mom / (sd_w * np.sqrt(WEEKS))
+    pre["carry"] = sig["carry"].reindex(R.index)
+
+    def zscore(x: pd.Series, lookbacks) -> pd.Series:
+        """把一个周度序列（收益或变化量）在多个回看期上的累计值标准化后截断到 ±1，再取平均。"""
+        sd = x.rolling(104, min_periods=52).std()
+        zs = [_clip_z(x.rolling(L, min_periods=L).sum() / (sd * np.sqrt(L))) for L in lookbacks]
+        return pd.concat(zs, axis=1).mean(axis=1, skipna=False)
+
+    # 引擎 B 的宏观因子（用市场价格代替宏观数据）
+    norm = R / sd_w.shift(1)
+    growth = norm[[c for c in GROWTH_BASKET if c in R]].mean(axis=1, skipna=True)
+    infl = norm[[c for c in INFLATION_BASKET if c in R]].mean(axis=1, skipna=True)
+    liq = norm["CN_10Y"] if "CN_10Y" in R else pd.Series(np.nan, index=R.index)
+    pre["macro"] = pd.DataFrame({"growth": zscore(growth, p.macro_lookbacks),
+                                 "inflation": zscore(infl, p.macro_lookbacks),
+                                 "liquidity": zscore(liq, p.macro_lookbacks)})
+    # 引擎 D 的驱动因子
+    y10 = sig["yields"]["UST_10Y_YLD"].reindex(R.index)
+    drivers = {
+        "usd": zscore(sig["dxy_ret"].reindex(R.index), p.macro_lookbacks),
+        "rates": zscore(y10.diff(), p.macro_lookbacks),
+        "oil": zscore(R["WTI"], p.macro_lookbacks),
+        "metals": zscore(R["BASE_METALS"], p.macro_lookbacks),
+        "vix": zscore(sig["vix"].reindex(R.index).diff(), p.vix_lookbacks),
+    }
+    pre["drivers"] = pd.DataFrame(drivers)
+    # 引擎 C 的国内商品篮子：等风险（反波动率）权重。估计篮子的风险时，有波动估计的合约都算进去
+    # （权重用上一周的波动）；实际交易时只穿透到数据够长、可以交易的合约
+    comm = [c for c in CN_COMM_FUT if c in R]
+    inv = 1.0 / sd_w[comm]
+    hist_w = inv.div(inv.sum(axis=1), axis=0)
+    pre["basket_ret"] = (hist_w.shift(1) * R[comm]).sum(axis=1, min_count=1)
+    inv = inv.where(R[comm].notna().cumsum() >= p.min_history)
+    pre["basket_w"] = inv.div(inv.sum(axis=1), axis=0)
+    return pre
+
+
+# ---------------------------------------------------------------- 四个引擎（返回事前波动 = 1 的仓位）
+
+def engine_a(ctx: _Ctx, p: V3Params) -> pd.Series:
+    assets = [a for a in A_ASSETS if a in ctx.avail]
+    if len(assets) < 10:
+        return pd.Series(dtype=float)
+    groups = {g: [a for a in m if a in assets] for g, m in A_GROUPS.items()}
+    groups = {g: m for g, m in groups.items() if m}
+    sq, sig = _sqrt_budgets(assets, groups), ctx.sigma[assets]
+    # 1）多周期时间序列动量：每个回看期一个子模块，各自先缩放到波动 1
+    ts_parts = [ctx.unit(np.sign(ctx.row(ctx.pre["cum"][L], assets)).fillna(0) * sq / sig)
+                for L in p.trend_lookbacks]
+    ts = ctx.unit(pd.concat(ts_parts, axis=1).fillna(0).mean(axis=1))
+    # 2）截面动量：每个类别内按风险调整后的动量排序，多强空弱
+    xs = pd.Series(0.0, index=assets)
+    for members in groups.values():
+        score = ctx.row(ctx.pre["xs"], members).dropna()
+        if len(score) >= 4:
+            rank = score.rank()
+            xs[score.index] = 2 * (rank - 1) / (len(score) - 1) - 1
+    xs = ctx.unit(xs * sq / sig)
+    # 3）展期收益：国内商品期货里，贴水（近月贵）的做多、升水的做空
+    comm = [a for a in CN_COMM_FUT if a in ctx.avail]
+    carry = ctx.row(ctx.pre["carry"], comm).dropna() if comm else pd.Series(dtype=float)
+    cr = pd.Series(dtype=float)
+    if len(carry) >= 6:
+        rank = carry.rank()
+        cr = ctx.unit((2 * (rank - 1) / (len(carry) - 1) - 1) / ctx.sigma[carry.index])
+    parts = [(0.5, ts), (0.25, xs), (0.25, cr)]
+    parts = [(k, w) for k, w in parts if len(w)]
+    total = sum(k for k, _ in parts)
+    w = pd.concat([w * (k / total) for k, w in parts], axis=1).fillna(0).sum(axis=1)
+    return ctx.unit(w)
+
+
+def engine_b(ctx: _Ctx, p: V3Params) -> pd.Series:
+    assets = [a for a in B_ASSETS if a in ctx.avail]
+    if len([a for a in assets if a in CN_COMM_FUT]) < 8 or "CN_10Y" not in assets:
+        return pd.Series(dtype=float)
+    m = ctx.pre["macro"].loc[ctx.t]
+    if m.isna().any():
+        return pd.Series(dtype=float)
+    g, infl, liq = m["growth"], m["inflation"], m["liquidity"]
+    macro = {}
+    for a in assets:
+        sec = SECTORS_CN.get(a)
+        if a in ("CN_EQ", "CN_EQ500"):
+            macro[a] = (g + liq) / 2            # 增长向上、货币宽松：做多股票
+        elif a in CN_BONDS:
+            macro[a] = (-g - infl) / 2          # 增长、通胀向下：做多债券
+        elif sec in ("黑色", "有色"):
+            macro[a] = g                        # 工业品跟增长
+        elif sec in ("能化", "农产品"):
+            macro[a] = infl                     # 能化、农产品跟通胀
+        elif a == "GOLD":
+            macro[a] = (liq - g) / 2            # 宽松、增长走弱：做多黄金
+        elif a == "CNY":
+            macro[a] = (g - liq) / 2            # 增长向上、货币偏紧：人民币升值
+    macro = pd.Series(macro)
+    own = pd.concat([np.sign(ctx.row(ctx.pre["cum"][L], assets)) for L in p.macro_lookbacks], axis=1).mean(axis=1)
+    s = (0.5 * macro + 0.5 * own.fillna(0)).clip(-1, 1)
+    # 防逆势：4 周内出现反向的极端走势时清零
+    z4 = ctx.row(ctx.pre["cum"][4], assets) / (ctx.row(ctx.pre["sd_w"], assets) * 2.0)
+    s[((s > 0) & (z4 < -p.breakout_z)) | ((s < 0) & (z4 > p.breakout_z))] = 0.0
+    sq = _sqrt_budgets(assets, B_GROUPS)
+    return ctx.unit(s * sq / ctx.sigma[assets])
+
+
+def engine_c(ctx: _Ctx, p: V3Params, R: pd.DataFrame) -> pd.Series:
+    """V2 的风险平价部分（趋势权重 0），国内商品篮子再穿透到各个期货合约。"""
+    cols = list(C_MAP)
+    hist = R.loc[:ctx.t, cols].dropna()
+    if len(hist) < p.min_history or not all(c in ctx.avail or c == "CN_COMM" for c in cols):
+        return pd.Series(dtype=float)
+    hist = hist.iloc[-144:].rename(columns=C_MAP)
+    pc = Params(strategy="v2", trend_weight=0.0, target_vol=1.0, max_leverage=1e9, halflife=p.halflife)
+    w, _ = target_positions(hist[list(pc.assets)], pc)
+    w = pd.Series(w, index=pc.assets).rename(index={v: k for k, v in C_MAP.items()})
+    bw = ctx.pre["basket_w"].loc[ctx.t].dropna()
+    look = bw * w["CN_COMM"]
+    w = pd.concat([w.drop("CN_COMM"), look])
+    return ctx.unit(w.groupby(level=0).sum())
+
+
+def engine_d(ctx: _Ctx, p: V3Params, others: dict) -> tuple:
+    """返回 (仓位, 尾部保护强度 h)。others：其他引擎的波动 = 1 的仓位，用来判断组合的股票风险。"""
+    assets = [a for a in D_ASSETS if a in ctx.avail]
+    drv = ctx.pre["drivers"].loc[ctx.t]
+    if len(assets) < 10 or drv.isna().any():
+        return pd.Series(dtype=float), 0.0
+    s = pd.Series(0.0, index=assets)
+    for grp, links in TRANSMISSION.items():
+        val = np.mean([sign * drv[name] for name, sign in links])
+        for a in grp:
+            if a in s.index:
+                s[a] = val
+    sq = _sqrt_budgets(assets, _class_groups(assets))
+    d1 = ctx.unit(s * sq / ctx.sigma[assets])
+    # 尾部保护：其他引擎合起来（含上面的传导部分）的股票风险占比
+    pool = [w for w in list(others.values()) + [d1] if len(w)]
+    p0 = pd.concat(pool, axis=1).fillna(0).mean(axis=1)
+    p0 = p0[p0 != 0]
+    h = 0.0
+    if len(p0):
+        S = ctx.cov.loc[p0.index, p0.index].values
+        mrc = S @ p0.values
+        var = float(p0.values @ mrc)
+        eq = np.array([CLASSES_V3[a] == "股票" for a in p0.index])
+        share = float((p0.values * mrc)[eq].sum() / var) if var > 0 else 0.0
+        lo, hi = p.hedge_band
+        h = float(np.clip((share - lo) / (hi - lo), 0.0, 1.0))
+    hedge = pd.Series(dtype=float)
+    if h > 0:
+        legs = {}
+        if "VIX_FUT" in ctx.avail:
+            legs["VIX_FUT"] = h * p.hedge_risk / ctx.sigma["VIX_FUT"]
+        safe = [a for a in HEDGE_SAFE if a in ctx.avail]
+        for a in safe:
+            legs[a] = h * p.hedge_risk / np.sqrt(len(safe)) / ctx.sigma[a]
+        hedge = pd.Series(legs)
+    w = pd.concat([d1, hedge], axis=1).fillna(0).sum(axis=1)
+    return ctx.unit(w), h
+
+
+# ---------------------------------------------------------------- 回测
+
+def _costs(dw: pd.Series, p: V3Params) -> float:
+    bps = np.array([p.cost_bps[CLASSES_V3[a]] for a in dw.index])
+    return float((dw.abs().values * bps).sum() / 1e4)
+
+
+def _buffer(target: pd.Series, prev: pd.Series, band: float) -> pd.Series:
+    """仓位变化小于原仓位 band 倍时维持原仓位；开仓、平仓、反向都照常执行。"""
+    idx = target.index.union(prev.index)
+    t, q = target.reindex(idx, fill_value=0.0), prev.reindex(idx, fill_value=0.0)
+    keep = (t != 0) & (q != 0) & (np.sign(t) == np.sign(q)) & ((t - q).abs() <= band * q.abs())
+    return t.where(~keep, q)
+
+
+def run_v3(weekly: pd.DataFrame, sig: dict, p: V3Params = None, start=None, end=None) -> V3Result:
+    """weekly：周度超额收益（load_v3_weekly 的结果）；sig：信号用数据。start：建仓日（净值 = 1）。"""
+    p = V3Params() if p is None else p
+    R = weekly.copy()
+    if end is not None:
+        R = R.loc[:pd.Timestamp(end)]
+    pre = _precompute(R, sig, p)
+    R["CN_COMM"] = pre["basket_ret"]
+    tradable = [c for c in weekly.columns]
+    dates = R.index
+    first = dates[0] if start is None else pd.Timestamp(start)
+
+    held = pd.Series(dtype=float)
+    eng_prev = {e: pd.Series(dtype=float) for e in p.engines}
+    rows_w, rows_c, rows_ec, rows_er, rows_h = {}, {}, {}, {}, {}
+    turnover, cost = {}, {}
+    eng_w_all = {e: {} for e in p.engines}
+    next_w = pd.Series(dtype=float)
+    started = False
+    for i, t in enumerate(dates):
+        if t < first:
+            continue
+        avail = [a for a in tradable if pre["count"].at[t, a] >= p.min_history and np.isfinite(pre["sd_w"].at[t, a])]
+        if len(avail) < 5:
+            continue
+        sigma = pre["sd_w"].loc[t, avail] * np.sqrt(WEEKS)
+        X = R[avail].loc[:t].iloc[-p.window:].values
+        C = ewma_corr(X, p.halflife)
+        cov = pd.DataFrame(C * np.outer(sigma.values, sigma.values), index=avail, columns=avail)
+        ctx = _Ctx(t, set(avail), sigma, cov, pre)
+
+        W = {}
+        if "A" in p.engines:
+            W["A"] = engine_a(ctx, p)
+        if "B" in p.engines:
+            W["B"] = engine_b(ctx, p)
+        if "C" in p.engines:
+            W["C"] = engine_c(ctx, p, R)
+        h = 0.0
+        if "D" in p.engines:
+            W["D"], h = engine_d(ctx, p, {e: W[e] for e in W})
+        live = {e: w for e, w in W.items() if len(w)}
+        if not live:
+            continue
+        if start is None and not started and len(live) < len(p.engines):
+            continue   # 没有指定建仓日时，等所有引擎都能运行再开始
+        raw = pd.concat([w / len(live) for w in live.values()], axis=1).fillna(0).sum(axis=1)
+        v = ctx.vol(raw)
+        if v <= 0:
+            continue
+        k = p.target_vol / v
+        target = raw * k
+        new = _buffer(target, held, p.buffer)
+        new = new[new != 0]
+        # 下一周的收益
+        if i + 1 < len(dates):
+            t1 = dates[i + 1]
+            r1 = R.loc[t1, tradable]
+            dw = new.reindex(new.index.union(held.index), fill_value=0) - held.reindex(
+                new.index.union(held.index), fill_value=0)
+            c = _costs(dw, p)
+            contrib = new * r1.reindex(new.index).fillna(0)
+            rows_w[t1], rows_c[t1] = new, contrib
+            turnover[t1], cost[t1] = float(dw.abs().sum()), c
+            ec = {}
+            for e, w in live.items():
+                pos = w * k / len(live)
+                ec[e] = float((pos * r1.reindex(pos.index).fillna(0)).sum())
+                eng_w_all[e][t1] = pos
+            ec["缓冲偏差"] = float(contrib.sum()) - sum(ec.values())
+            rows_ec[t1] = ec
+            er = {}
+            for e in p.engines:
+                pos = W.get(e, pd.Series(dtype=float)) * p.engine_vol
+                prev = eng_prev[e]
+                idx = pos.index.union(prev.index)
+                d = pos.reindex(idx, fill_value=0) - prev.reindex(idx, fill_value=0)
+                er[e] = (float((pos * r1.reindex(pos.index).fillna(0)).sum()) - _costs(d, p)) if len(pos) else np.nan
+                eng_prev[e] = pos
+            rows_er[t1] = er
+            rows_h[t1] = h
+            started = True
+        else:
+            next_w = new
+        held = new
+
+    if not rows_w:
+        raise ValueError("数据不够，没有可以回测的区间")
+    weights = pd.DataFrame(rows_w).T.fillna(0.0).sort_index()
+    contrib = pd.DataFrame(rows_c).T.fillna(0.0).sort_index()
+    order = [a for a in tradable if a in weights.columns]
+    weights, contrib = weights[order], contrib.reindex(columns=order, fill_value=0.0)
+    cost_s = pd.Series(cost).sort_index().rename("cost")
+    excess = (contrib.sum(axis=1) - cost_s).rename("excess")
+    returns = (excess + p.cash_rate / WEEKS).rename("return")
+    nav0 = pd.Series([1.0], index=[dates[dates.get_loc(weights.index[0]) - 1]])
+    nav = pd.concat([nav0, (1 + returns).cumprod()]).rename("nav")
+    eng_w = {e: pd.DataFrame(v).T.sort_index() for e, v in eng_w_all.items() if v}
+    return V3Result(nav=nav, returns=returns, excess=excess, weights=weights, contrib=contrib,
+                    turnover=pd.Series(turnover).sort_index().rename("turnover"), cost=cost_s,
+                    next_weights=next_w, params=p, asset_returns=R.loc[weights.index, order],
+                    engine_contrib=pd.DataFrame(rows_ec).T.sort_index(),
+                    engine_returns=pd.DataFrame(rows_er).T.sort_index(), engine_weights=eng_w,
+                    hedge_state=pd.Series(rows_h).sort_index().rename("hedge"))
+
+
+# ---------------------------------------------------------------- 报表
+
+def class_attribution(res: V3Result) -> pd.DataFrame:
+    """逐年按资产类别归因（各项当年赚的钱 ÷ 年初净值，%），最后一行是累计贡献（百分点）。"""
+    nav_prev = res.nav.shift(1).reindex(res.contrib.index)
+    comp = res.contrib.T.groupby(lambda a: CLASSES_V3[a]).sum().T
+    comp = comp.reindex(columns=[c for c in CLASS_ORDER_V3 if c in comp.columns])
+    comp["现金"] = res.params.cash_rate / WEEKS
+    comp["成本"] = -res.cost
+    money = comp.mul(nav_prev, axis=0)
+    y = money.index.year
+    start_nav = nav_prev.groupby(y).first()
+    yearly = money.groupby(y).sum().div(start_nav, axis=0) * 100
+    yearly.loc["全程"] = money.sum() * 100 / res.nav.iloc[0]
+    yearly["合计"] = yearly.sum(axis=1)
+    yearly.index.name = "年份"
+    return yearly
+
+
+def engine_attribution(res: V3Result) -> pd.DataFrame:
+    """逐年按引擎归因（口径同 class_attribution）。"""
+    nav_prev = res.nav.shift(1).reindex(res.engine_contrib.index)
+    comp = res.engine_contrib.rename(columns=lambda e: ENGINE_NAMES.get(e, e)).copy()
+    comp["现金"] = res.params.cash_rate / WEEKS
+    comp["成本"] = -res.cost
+    money = comp.mul(nav_prev, axis=0)
+    y = money.index.year
+    yearly = money.groupby(y).sum().div(nav_prev.groupby(y).first(), axis=0) * 100
+    yearly.loc["全程"] = money.sum() * 100 / res.nav.iloc[0]
+    yearly["合计"] = yearly.sum(axis=1)
+    yearly.index.name = "年份"
+    return yearly
+
+
+def engine_stats(res: V3Result, start=None, end=None) -> pd.DataFrame:
+    """各引擎单独运行（目标波动 engine_vol）的绩效，以及引擎之间的相关性、有效独立押注数。"""
+    er = res.engine_returns.loc[start:end].dropna(how="all")
+    out = {}
+    for e in er.columns:
+        x = er[e].dropna()
+        if len(x) < 26:
+            continue
+        nav = (1 + x + res.params.cash_rate / WEEKS).cumprod()
+        yrs = len(x) / WEEKS
+        dd = (nav / nav.cummax() - 1).min()
+        out[ENGINE_NAMES[e]] = {"年化收益%": (nav.iloc[-1] ** (1 / yrs) - 1) * 100,
+                                "年化波动%": x.std() * np.sqrt(WEEKS) * 100,
+                                "夏普": x.mean() / x.std() * np.sqrt(WEEKS),
+                                "最大回撤%": dd * 100, "周收益偏度": x.skew(), "周数": len(x)}
+    return pd.DataFrame(out).T
+
+
+def diversification(res: V3Result, start=None, end=None) -> dict:
+    """引擎之间的相关矩阵、两两平均相关、Meucci 有效独立押注数（相关矩阵特征值的熵）。"""
+    er = res.engine_returns.loc[start:end].dropna()
+    C = er.corr()
+    n = len(C)
+    vals = np.clip(np.linalg.eigvalsh(C.values), 1e-12, None)
+    pk = vals / vals.sum()
+    return {"相关矩阵": C.rename(index=ENGINE_NAMES, columns=ENGINE_NAMES),
+            "两两平均相关": float(C.values[np.triu_indices(n, 1)].mean()),
+            "有效独立押注数": float(np.exp(-(pk * np.log(pk)).sum())),
+            "特征值": sorted(vals.tolist(), reverse=True)}

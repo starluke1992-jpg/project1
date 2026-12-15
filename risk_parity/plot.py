@@ -6,6 +6,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.dates as mdates  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
+import pandas as pd  # noqa: E402
 
 from .engine import CLASS_ORDER, CLASSES, BacktestResult  # noqa: E402
 
@@ -116,6 +117,65 @@ def plot_backtest(res: BacktestResult, path: str, title: str = None):
     else:
         _lines(axes[1], res.weights, COLORS, res.labels)
         axes[1].set_title("名义仓位（占净值，倍）", loc="left", color=TEXT, fontsize=11, pad=8)
+    axes[-1].xaxis.set_major_locator(mdates.YearLocator())
+    axes[-1].xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
+    fig.savefig(path, dpi=200, facecolor="white")
+    plt.close(fig)
+
+
+ENGINE_COLORS = {"A": "#257de0", "B": "#f47230", "C": "#00b894", "D": "#f2a600"}
+
+
+def plot_v3(res, path: str, title: str = None):
+    """V3：上面是组合净值；中间是四个引擎各自单独运行的净值；下面是引擎 D 尾部保护的强度。"""
+    from .v3 import ENGINE_NAMES
+
+    p = res.params
+    has_d = "D" in p.engines
+    panels = 3 if has_d else 2
+    fig, axes = plt.subplots(panels, 1, figsize=(10, 10 if has_d else 8.4), sharex=True,
+                             gridspec_kw={"height_ratios": [1.5, 1.2, 0.55][:panels]})
+    fig.subplots_adjust(left=0.07, right=0.80, top=0.835 if has_d else 0.80, bottom=0.06, hspace=0.32)
+    fig.text(0.07, 0.955, title or "多引擎全球宏观回测", fontsize=14, color=TEXT, weight="bold")
+    sub = ("引擎：" + "、".join(ENGINE_NAMES[e] for e in p.engines) + "\n"
+           f"各引擎缩放到相同波动后等权合成，同一资产先合并成净仓位，再缩放到 {p.target_vol:.0%} 的年化目标波动\n"
+           f"指数加权协方差（半衰期 {p.halflife:g} 周），每周调仓，交易缓冲 {p.buffer:.0%}，按类别计成本；未计管理费")
+    fig.text(0.07, 0.94, sub, fontsize=8.8, color=TEXT2, va="top", linespacing=1.6)
+    for ax in axes:
+        _style(ax)
+
+    a1 = axes[0]
+    nav = res.nav
+    a1.plot(nav.index, nav.values, color=NAV, lw=2)
+    a1.annotate(f"{nav.iloc[-1]:.2f}", (nav.index[-1], nav.iloc[-1]), xytext=(6, 0),
+                textcoords="offset points", va="center", color=TEXT, fontsize=10)
+    a1.set_title("组合净值（建仓日 = 1）", loc="left", color=TEXT, fontsize=11, pad=8)
+
+    a2 = axes[1]
+    er = res.engine_returns.reindex(columns=list(p.engines)).fillna(0.0)
+    navs = (1 + er + p.cash_rate / 52).cumprod()
+    navs = pd.concat([pd.DataFrame([[1.0] * len(navs.columns)], index=[nav.index[0]], columns=navs.columns), navs])
+    for e in navs.columns:
+        a2.plot(navs.index, navs[e].values, color=ENGINE_COLORS[e], lw=1.8, label=ENGINE_NAMES[e])
+    lo, hi = navs.min().min(), navs.max().max()
+    ends = _spread([navs[e].iloc[-1] for e in navs.columns], (hi - lo) * 0.08)
+    dx = (navs.index[-1] - navs.index[0]) * 0.012
+    for e, y in zip(navs.columns, ends):
+        a2.text(navs.index[-1] + dx, y, f"{ENGINE_NAMES[e]} {navs[e].iloc[-1]:.2f}", va="center", color=TEXT,
+                fontsize=9.5, clip_on=False)
+    a2.axhline(1.0, color=AXIS, lw=0.8)
+    a2.set_ylim(lo - (hi - lo) * 0.05, hi + (hi - lo) * 0.12)
+    a2.set_title(f"各引擎单独运行的净值（目标波动 {p.engine_vol:.0%}）", loc="left", color=TEXT, fontsize=11, pad=8)
+
+    if has_d:
+        a3 = axes[2]
+        h = res.hedge_state
+        a3.fill_between(h.index, 0, h.values, color=ENGINE_COLORS["D"], alpha=0.55, lw=0, step="post")
+        a3.set_ylim(0, 1.05)
+        a3.set_yticks([0, 0.5, 1])
+        a3.set_title("引擎 D 尾部保护的强度（0 = 关闭，1 = 满仓）", loc="left", color=TEXT, fontsize=11, pad=8)
+    pad = pd.Timedelta(days=10)       # 不留默认的 5% 边距，免得横轴末尾多出一个没有数据的年份
+    axes[-1].set_xlim(nav.index[0] - pad, nav.index[-1] + pad)
     axes[-1].xaxis.set_major_locator(mdates.YearLocator())
     axes[-1].xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
     fig.savefig(path, dpi=200, facecolor="white")

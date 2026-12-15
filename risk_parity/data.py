@@ -76,13 +76,21 @@ def _download(url: str, retries: int = 4, timeout: float = 40) -> bytes:
 
 
 def parse_yahoo(raw: bytes) -> pd.Series:
-    """解析 v8 chart 返回的 JSON：优先用复权收盘价（adjclose），日期换成交易所当地日期。"""
+    """解析 v8 chart 返回的 JSON：优先用复权收盘价（adjclose），日期换成交易所当地日期。
+
+    有交易所时区名时按时区换算（含夏令时）。外汇、美元指数的日线时间戳是当地零点，
+    只用固定时差的话，夏令时期间每根日线都会被记到前一天。
+    """
     r = json.loads(raw)["chart"]["result"][0]
     ts = r.get("timestamp")
     if not ts:
         raise ValueError("Yahoo 返回里没有行情数据")
-    offset = r.get("meta", {}).get("gmtoffset", 0)
-    idx = pd.to_datetime(np.asarray(ts, dtype="int64") + offset, unit="s").normalize()
+    meta = r.get("meta", {})
+    utc = pd.to_datetime(np.asarray(ts, dtype="int64"), unit="s", utc=True)
+    if meta.get("exchangeTimezoneName"):
+        idx = utc.tz_convert(meta["exchangeTimezoneName"]).tz_localize(None).normalize()
+    else:
+        idx = (utc + pd.Timedelta(seconds=meta.get("gmtoffset", 0))).tz_localize(None).normalize()
     adj = r["indicators"].get("adjclose", [{}])[0].get("adjclose")
     px = adj if adj is not None else r["indicators"]["quote"][0]["close"]
     s = pd.Series(px, index=idx, dtype="float64")

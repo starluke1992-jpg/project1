@@ -10,6 +10,8 @@
   python -m risk_parity --capital 5000000                   # 按最新目标仓位折算名义金额和期货手数
   python -m risk_parity --strategy v2                       # V2：全球九资产风险平价 + 趋势跟踪
   python -m risk_parity --strategy v2 --trend-weight 0      # V2 只保留风险平价部分
+  python -m risk_parity --strategy v3 --attribution         # V3：四个收益引擎 + 等风险合成
+  python -m risk_parity --strategy v3 --engines C,D         # V3 只用其中几个引擎
 """
 import argparse
 import itertools
@@ -19,10 +21,107 @@ import pandas as pd
 
 from .data import DEFAULT_CACHE, EXTRA, load_series, load_weekly
 from .engine import Params, run_backtest
-from .report import (attribution, compare_nav, format_stats, grouped_attribution, load_nav_csv, perf_stats,
-                     position_sizing, yearly_table)
+from .report import (attribution, calendar_returns, compare_nav, format_stats, grouped_attribution, load_nav_csv,
+                     perf_stats, position_sizing, yearly_table)
 
-NAMES = {"v1": "中国四资产风险平价（V1）", "v2": "全球风险平价 + 趋势跟踪（V2）"}
+NAMES = {"v1": "中国四资产风险平价（V1）", "v2": "全球风险平价 + 趋势跟踪（V2）", "v3": "多引擎全球宏观（V3）"}
+
+
+def _engines(text: str) -> tuple:
+    out = tuple(x.strip().upper() for x in text.split(",") if x.strip())
+    if not out or set(out) - set("ABCD"):
+        raise argparse.ArgumentTypeError("引擎写成用逗号分隔的字母，如 A,B,C,D")
+    return out
+
+
+def _print_compare(res, path):
+    stats, hy = compare_nav(res, load_nav_csv(path))
+    print(f"\n与 {path} 对比：")
+    for k, v in stats.items():
+        if k == "年化 alpha":
+            v = f"{v:+.2%}"
+        elif k == "跟踪误差（年化）":
+            v = f"{v:.2%}"
+        elif isinstance(v, float):
+            v = f"{v:.2f}"
+        print(f"  {k}：{v}")
+    print("\n半年度收益（%）：")
+    print(hy.to_string(float_format=lambda v: f"{v:+.1f}"))
+
+
+def _main_v3(args):
+    from .v3 import (ENGINE_NAMES, V3Params, class_attribution, diversification, engine_attribution, engine_stats,
+                     run_v3)
+    from .v3_data import CLASSES_V3, LABELS_V3, load_v3_weekly
+
+    print("读取数据（第一次运行要下载一千多个期货合约，需要十几分钟；之后用缓存）……", flush=True)
+    weekly, sig = load_v3_weekly(args.data_dir, args.refresh, args.cash_rate, args.tl_proxy_mult, args.foreign_lag)
+    p = V3Params(target_vol=args.target_vol, halflife=args.halflife, cash_rate=args.cash_rate,
+                 engines=args.engines, buffer=args.buffer)
+    res = run_v3(weekly, sig, p, start=args.start, end=args.end)
+    f2 = lambda v: f"{v:.2f}"
+    print(f"{NAMES['v3']}：" + "、".join(ENGINE_NAMES[e] for e in p.engines))
+    print("绩效：")
+    print(format_stats(perf_stats(res)))
+    print("\n逐年收益（%）：")
+    print((calendar_returns(res) * 100).to_frame().T.to_string(float_format=lambda v: f"{v:+.1f}", index=False))
+    print(f"\n各引擎单独运行（目标波动 {p.engine_vol:.0%}，扣各自的交易成本）：")
+    print(engine_stats(res, start=res.nav.index[0]).to_string(float_format=f2))
+    if len(p.engines) > 1:
+        div = diversification(res, start=res.nav.index[0])
+        print("\n引擎之间的周收益相关系数：")
+        print(div["相关矩阵"].to_string(float_format=f2))
+        print(f"  两两平均相关 {div['两两平均相关']:.3f}；有效独立押注数 {div['有效独立押注数']:.2f} / {len(div['特征值'])}")
+    if "D" in p.engines:
+        h = res.hedge_state
+        print(f"\n尾部保护：{(h > 0).mean():.0%} 的周处于开启状态，开启时平均强度 {h[h > 0].mean():.2f}"
+              if (h > 0).any() else "\n尾部保护：回测期间没有开启")
+    nw = res.next_weights
+    by_cls = nw.groupby(lambda a: CLASSES_V3[a]).sum()
+    print(f"\n下一周目标仓位（用截至 {res.weights.index[-1]:%Y-%m-%d} 的数据），按类别合计的名义仓位：")
+    print("  " + "，".join(f"{c} {v:+.2f} 倍" for c, v in by_cls.items()) + f"；总名义仓位 {nw.abs().sum():.2f} 倍")
+    risk = (nw * weekly[nw.index].iloc[-156:].std() * (52 ** 0.5)).abs().sort_values(ascending=False)
+    print("  风险最大的 10 个仓位：" + "，".join(f"{LABELS_V3[a]} {nw[a]:+.2f} 倍" for a in risk.index[:10]))
+
+    if args.attribution:
+        print("\n逐年归因·按资产类别（各项当年赚的钱 ÷ 年初净值，%；加总 = 当年收益；“全程”为累计贡献，百分点）：")
+        print(class_attribution(res).to_string(float_format=lambda v: f"{v:+.2f}"))
+        print("\n逐年归因·按引擎（口径同上；“缓冲偏差”是交易缓冲让实际仓位偏离目标仓位带来的收益）：")
+        print(engine_attribution(res).to_string(float_format=lambda v: f"{v:+.2f}"))
+        summary, _ = attribution(res)
+        top = summary.drop(index=["现金收益", "交易成本", "合计"]).sort_values("累计贡献")
+        print("\n累计贡献最多和最少的资产（百分点）：")
+        print("  最多：" + "，".join(f"{a} {v:+.1f}" for a, v in top["累计贡献"].iloc[::-1].head(8).items()))
+        print("  最少：" + "，".join(f"{a} {v:+.1f}" for a, v in top["累计贡献"].head(8).items()))
+
+    if args.grid:
+        print("\n引擎组合与交易缓冲（同一区间，组合目标波动不变）：")
+        rows = []
+        combos = [p.engines] + [(e,) for e in p.engines] + [
+            tuple(x for x in p.engines if x != e) for e in p.engines] if len(p.engines) > 1 else [p.engines]
+        specs = [(c, p.buffer) for c in combos] + [(p.engines, b) for b in (0.0, 0.1, 0.3) if b != p.buffer]
+        for eng, buf in specs:
+            r = run_v3(weekly, sig, replace(p, engines=eng, buffer=buf), start=res.nav.index[0], end=args.end)
+            s = perf_stats(r)
+            rows.append({"引擎": "".join(eng), "缓冲": buf, "年化收益%": s["年化收益"] * 100,
+                         "年化波动%": s["年化波动"] * 100, "夏普": s["夏普比率"], "最大回撤%": s["最大回撤"] * 100,
+                         "年化换手": s["年化换手"], "年化成本%": s["年化交易成本"] * 100})
+        print(pd.DataFrame(rows).to_string(index=False, float_format=f2))
+
+    if args.compare:
+        _print_compare(res, args.compare)
+    if args.out:
+        df = pd.concat([res.nav, res.returns, res.excess, res.turnover, res.cost, res.hedge_state,
+                        res.engine_returns.add_prefix("engine_"), res.weights.add_prefix("w_")], axis=1)
+        df.index.name = "date"
+        df.to_csv(args.out, float_format="%.6f")
+        print(f"\n每周明细已保存：{args.out}")
+    if args.plot:
+        from .plot import plot_v3
+
+        plot_v3(res, args.plot, title=f"{NAMES['v3']}回测")
+        print(f"图已保存：{args.plot}")
+    return res
 
 
 def _lookbacks(text: str) -> tuple:
@@ -38,8 +137,12 @@ def _lookbacks(text: str) -> tuple:
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m risk_parity",
                                  description="风险平价回测：V1 中国四资产 / V2 全球风险平价 + 趋势跟踪")
-    ap.add_argument("--strategy", choices=["v1", "v2"], default="v1",
-                    help="v1 中国四资产风险平价（默认）；v2 全球九资产风险平价 + 趋势跟踪")
+    ap.add_argument("--strategy", choices=["v1", "v2", "v3"], default="v1",
+                    help="v1 中国四资产风险平价（默认）；v2 全球九资产风险平价 + 趋势跟踪；v3 四个收益引擎的全球宏观组合")
+    ap.add_argument("--engines", type=_engines, default=("A", "B", "C", "D"),
+                    help="V3：用哪几个引擎，逗号分隔，默认 A,B,C,D")
+    ap.add_argument("--buffer", type=float, default=0.2,
+                    help="V3：仓位变化小于原仓位的这个比例时不交易（开仓、平仓、反向除外），默认 0.2")
     ap.add_argument("--trend-weight", type=float,
                     help="趋势部分的权重（0~1）：组合 = (1−θ)×风险平价 + θ×趋势。默认 V1 为 0，V2 为 0.25")
     ap.add_argument("--trend-lookbacks", type=_lookbacks, default=(4, 13, 26, 52),
@@ -70,6 +173,8 @@ def main(argv=None):
     ap.add_argument("--compare", help="对比用的净值 CSV（列 date,nav 或 日期,净值）")
     ap.add_argument("--capital", type=float, help="账户规模（元）：按最新目标仓位折算名义金额和期货手数")
     args = ap.parse_args(argv)
+    if args.strategy == "v3":
+        return _main_v3(args)
 
     weekly, px = load_weekly(args.data_dir, args.refresh, args.cash_rate, args.tl_proxy_mult,
                              args.strategy, args.foreign_lag)
@@ -128,18 +233,7 @@ def main(argv=None):
             print(pd.DataFrame(rows).to_string(index=False, float_format=lambda v: f"{v:.2f}"))
 
     if args.compare:
-        stats, hy = compare_nav(res, load_nav_csv(args.compare))
-        print(f"\n与 {args.compare} 对比：")
-        for k, v in stats.items():
-            if k == "年化 alpha":
-                v = f"{v:+.2%}"
-            elif k == "跟踪误差（年化）":
-                v = f"{v:.2%}"
-            elif isinstance(v, float):
-                v = f"{v:.2f}"
-            print(f"  {k}：{v}")
-        print("\n半年度收益（%）：")
-        print(hy.to_string(float_format=lambda v: f"{v:+.1f}"))
+        _print_compare(res, args.compare)
 
     if args.capital:
         prices = {k: px[k].dropna().iloc[-1] for k in ("TL", "T")}
