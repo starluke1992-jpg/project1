@@ -50,3 +50,38 @@ def test_analyze_period_recovers_exposures_and_attribution_adds_up():
     assert list(out["contrib"].index) == CLASSES + [CASH, RESIDUAL]
     assert out["contrib"].sum() == pytest.approx(out["total_return"], abs=1e-12)
     assert out["risk_share"].sum() == pytest.approx(1.0)
+
+
+def _synthetic_proxy_rets(start="2026-07-01", end="2026-12-14", seed=4):
+    from all_weather.allw import PROXY_TICKERS
+    rng = np.random.default_rng(seed)
+    idx = pd.bdate_range(start, end)
+    rets = pd.DataFrame(rng.normal(0.0002, 0.008, size=(len(idx), len(PROXY_TICKERS))), index=idx, columns=PROXY_TICKERS)
+    cash = pd.Series(0.04 / 252, index=idx)
+    return rets, cash
+
+
+def test_official_attribution_has_no_residual_when_fund_matches_official_exposure():
+    from all_weather.allw import OFFICIAL_EXPOSURE, PROXIES, official_attribution
+    rets, cash = _synthetic_proxy_rets()
+    excess = rets.sub(cash, axis=0)
+    dates = OFFICIAL_EXPOSURE.columns
+    asof = dates[dates.searchsorted(rets.index, side="left") - 1]
+    fund = cash.copy()
+    for key, proxy in PROXIES.items():
+        fund += OFFICIAL_EXPOSURE.loc[key].reindex(asof).to_numpy() * sum(s * excess[t] for t, s in proxy.items())
+    rets[FUND] = fund
+    out = official_attribution(rets, cash, "2026-07-01", "2026-09-30")
+    assert out[RESIDUAL] == pytest.approx(0, abs=1e-12)
+    assert out.sum() == pytest.approx((1 + rets.loc[:"2026-09-30", FUND]).prod() - 1, abs=1e-12)
+
+
+def test_official_attribution_uses_only_previously_published_exposure():
+    from all_weather.allw import OFFICIAL_EXPOSURE, official_attribution
+    rets, cash = _synthetic_proxy_rets("2026-09-30", "2026-09-30")
+    rets[:] = 0.0
+    rets["GLD"] = 0.01
+    rets[FUND] = 0.0
+    out = official_attribution(rets, cash.mul(0), "2026-09-30", "2026-09-30")
+    # 9/30 当天只能用 6/30 公布的敞口，不能用当天收盘后才公布的 9/30 数值
+    assert out["黄金"] == pytest.approx(OFFICIAL_EXPOSURE.loc[("黄金", "黄金"), pd.Timestamp("2026-06-30")] * 0.01)

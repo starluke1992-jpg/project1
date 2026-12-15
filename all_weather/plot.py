@@ -62,8 +62,9 @@ CLASS_COLORS = {"股票": "#2e86c1", "名义国债": "#c0392b", "通胀挂钩债
                 "商品": "#f4d03f", "现金": "#82e0aa", "残差（选择/择时/费用/噪音）": "#7f8c8d"}
 
 
-def plot_allw(daily: pd.DataFrame, rolling: pd.DataFrame, contrib: pd.DataFrame, path: str):
-    """ALLW：累计收益对比、滚动估计的有效敞口、分年度收益归因。"""
+def plot_allw(daily: pd.DataFrame, rolling: pd.DataFrame, contrib: pd.DataFrame, path: str,
+              official: pd.DataFrame | None = None):
+    """ALLW：累计收益对比、滚动估计的有效敞口（叠加官方公布值）、分年度收益归因。"""
     fig = plt.figure(figsize=(12, 11))
     gs = fig.add_gridspec(3, 1, height_ratios=[2.2, 2, 2])
     ax_cum, ax_exp, ax_att = fig.add_subplot(gs[0]), fig.add_subplot(gs[1]), fig.add_subplot(gs[2])
@@ -81,6 +82,13 @@ def plot_allw(daily: pd.DataFrame, rolling: pd.DataFrame, contrib: pd.DataFrame,
     cols = [c for c in rolling.columns if rolling[c].max() > 0]
     ax_exp.stackplot(rolling.index, rolling[cols].T.values, labels=cols,
                      colors=[CLASS_COLORS[c] for c in cols], alpha=0.9)
+    if official is not None:
+        # 官方公布值按同样的堆叠顺序画成各层上沿的点
+        stacked = official.reindex(cols).fillna(0.0).cumsum()
+        for c in cols:
+            ax_exp.scatter(stacked.columns, stacked.loc[c], color=CLASS_COLORS[c], edgecolor="black",
+                           zorder=4, s=36, marker="o")
+        ax_exp.scatter([], [], color="white", edgecolor="black", marker="o", label="官方公布（各层上沿）")
     ax_exp.set_title("滚动 126 个交易日估计的有效名义敞口（合计即总杠杆）", loc="left", fontsize=12)
     ax_exp.yaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1.0, decimals=0))
     ax_exp.legend(loc="center left", bbox_to_anchor=(1.0, 0.5), frameon=False)

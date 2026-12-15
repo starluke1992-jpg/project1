@@ -6,6 +6,11 @@
 每个自然年单独回归一次，得到这一年的平均配置；再把收益按 β 拆到各类资产上（Carino 方法链接各日贡献，
 各部分加起来正好等于全年复利收益）。
 
+道富公布了 2026 年几个时点的官方名义敞口（OFFICIAL_EXPOSURE），用来核对回归估计，
+并对 2026 年下半年做“官方敞口 × 代理资产收益”的持仓归因（official_attribution）。
+回归用二级市场收盘价，不用基金净值：ALLW 的净值按海外期货当地收盘价计算，
+和美股收盘时定价的因子 ETF 有时差，用净值回归 R² 从 0.92~0.94 降到 0.83~0.85。
+
   python -m all_weather.allw              # 输出到 results/
 """
 import argparse
@@ -65,8 +70,8 @@ def carino_link(parts: pd.DataFrame) -> pd.Series:
     return parts.mul(k / big_k, axis=0).sum()
 
 
-def load_data(cache_dir=DEFAULT_CACHE, refresh=False):
-    tickers = [FUND, *FACTORS]
+def load_data(cache_dir=DEFAULT_CACHE, refresh=False, extra=()):
+    tickers = [FUND, *FACTORS] + [t for t in extra if t != FUND and t not in FACTORS]
     prices = pd.DataFrame({t: clean_prices(load_raw(t, cache_dir, refresh)) for t in tickers})
     prices = prices.loc[prices[FUND].first_valid_index():].ffill()
     cash_rate = load_cash_rate(prices.index, "^IRX", cache_dir=cache_dir, refresh=refresh)
@@ -84,13 +89,7 @@ def analyze_period(rets: pd.DataFrame, cash: pd.Series, n_boot: int = 300, seed:
     beta = fit["beta"]
     cls_of = {t: c for t, (_, c) in FACTORS.items()}
 
-    # 收益归因：每天 总收益 = 现金 + Σβ·超额收益 + (α + 残差)
-    parts = X.mul(beta, axis=1)
-    parts[CASH] = cash
-    parts[RESIDUAL] = fit["alpha"] + fit["resid"]
-    linked = carino_link(parts)
-    by_class = linked[list(FACTORS)].groupby(cls_of).sum().reindex(CLASSES)
-    contrib = pd.concat([by_class, linked[[CASH, RESIDUAL]]])
+    contrib = regression_attribution(rets, cash, beta)
 
     # 风险归因：各大类对拟合部分方差的贡献占比
     cov = X.cov().to_numpy()
@@ -127,6 +126,21 @@ def analyze_period(rets: pd.DataFrame, cash: pd.Series, n_boot: int = 300, seed:
     }
 
 
+def regression_attribution(rets: pd.DataFrame, cash: pd.Series, beta: pd.Series) -> pd.Series:
+    """按给定 β 拆分收益：每天 总收益 = 现金 + Σβ·超额收益 + 残差（含 α），再用 Carino 链接。
+
+    β 可以来自另一段时间（例如用全年 β 拆某个季度），残差吸收所有解释不了的部分。
+    """
+    excess = rets[list(FACTORS)].sub(cash, axis=0)
+    cls_of = {t: c for t, (_, c) in FACTORS.items()}
+    parts = excess.mul(beta, axis=1)
+    parts[CASH] = cash
+    parts[RESIDUAL] = rets[FUND] - parts.sum(axis=1)
+    linked = carino_link(parts)
+    by_class = linked[list(FACTORS)].groupby(cls_of).sum().reindex(CLASSES)
+    return pd.concat([by_class, linked[[CASH, RESIDUAL]]])
+
+
 def _with_bond_total(exposure: pd.Series) -> pd.Series:
     return pd.concat([exposure, pd.Series({BONDS: exposure["名义国债"] + exposure["通胀挂钩债"]})])
 
@@ -140,6 +154,67 @@ def rolling_exposures(rets: pd.DataFrame, cash: pd.Series, window: int = 126, st
         beta = style_regression(win[FUND], win[list(FACTORS)])["beta"]
         rows[win.index[-1]] = beta.groupby(cls_of).sum().reindex(CLASSES)
     return pd.DataFrame(rows).T
+
+
+# 道富公布的官方名义敞口（占净值 %）。来源：
+#   2026-06-30：2026Q3 季度快照（Quarterly Snapshot）中 9/30 的数值减去“较上季度变化”推算
+#   2026-09-30：2026Q3 季度快照
+#   2026-11-30：资产类别敞口表（Asset Class Exposure）
+#   2026-12-11：每日持仓文件，按期货/互换名义价值、现货市值自行汇总
+OFFICIAL_DATES = ["2026-06-30", "2026-09-30", "2026-11-30", "2026-12-11"]
+OFFICIAL_EXPOSURE = pd.DataFrame.from_dict({
+    ("名义国债", "美国"): [36.0, 36.3, 35.2, 35.8],
+    ("名义国债", "欧洲"): [18.0, 18.5, 18.5, 18.8],
+    ("名义国债", "澳大利亚"): [9.2, 9.4, 9.8, 9.4],
+    ("名义国债", "英国"): [6.3, 6.5, 6.7, 6.8],
+    ("股票", "美国"): [13.7, 13.6, 13.9, 13.5],
+    ("股票", "欧元区"): [9.5, 9.5, 9.7, 9.3],
+    ("股票", "日本"): [4.7, 4.9, 4.9, 4.7],
+    ("股票", "新兴市场"): [4.4, 4.4, 4.5, 4.4],
+    ("股票", "英国"): [4.0, 4.0, 4.2, 3.9],
+    ("股票", "澳大利亚"): [3.7, 3.8, 3.8, 3.7],
+    ("股票", "中国"): [3.2, 3.4, 3.4, 3.5],
+    ("通胀挂钩债", "美国"): [36.0, 36.5, 37.4, 37.6],
+    ("商品", "广义商品"): [23.0, 23.1, 23.4, 25.0],
+    ("黄金", "黄金"): [9.7, 9.6, 9.5, 9.9],
+}, orient="index", columns=pd.to_datetime(OFFICIAL_DATES)) / 100
+OFFICIAL_EXPOSURE.index = pd.MultiIndex.from_tuples(OFFICIAL_EXPOSURE.index, names=["大类", "地区"])
+
+# 每项敞口用哪些 ETF 的收益近似（权重之和为 1）
+PROXIES = {
+    ("名义国债", "美国"): {"IEF": 0.7, "TLT": 0.3},      # 持仓：10 年期货 24.9%、长债期货 10.9%
+    ("名义国债", "欧洲"): {"BNDX": 1.0},                 # 德国 Bund 期货；非美债券（美元对冲）近似
+    ("名义国债", "澳大利亚"): {"BNDX": 1.0},
+    ("名义国债", "英国"): {"BNDX": 1.0},
+    ("股票", "美国"): {"SPYM": 1.0},                     # ALLW 直接持有 SPYM
+    ("股票", "欧元区"): {"HEZU": 1.0},                   # 期货只有当地货币收益，用汇率对冲版 ETF
+    ("股票", "日本"): {"HEWJ": 1.0},
+    ("股票", "新兴市场"): {"SPEM": 1.0},                 # ALLW 直接持有 SPEM
+    ("股票", "英国"): {"EWU": 1.0},                      # 没有对冲版，含汇率
+    ("股票", "澳大利亚"): {"EWA": 1.0},                  # 没有对冲版，含汇率
+    ("股票", "中国"): {"GXC": 1.0},                      # ALLW 直接持有 GXC
+    ("通胀挂钩债", "美国"): {"TIP": 0.61, "LTPZ": 0.39},  # 持仓：2034-36 年到期 22.9%、2042-56 年到期 14.7%
+    ("商品", "广义商品"): {"DJP": 1.0},                  # 彭博商品总收益指数互换；DJP 跟踪同一指数
+    ("黄金", "黄金"): {"GLD": 1.0},
+}
+PROXY_TICKERS = sorted({t for m in PROXIES.values() for t in m})
+
+
+def official_attribution(rets: pd.DataFrame, cash: pd.Series, start, end=None) -> pd.Series:
+    """官方敞口 × 代理资产超额收益的归因。每天用此前最近一次公布的敞口（不用未来的敞口）。"""
+    rets, cash = rets.loc[start:end], cash.loc[start:end]
+    excess = rets.sub(cash, axis=0)
+    dates = OFFICIAL_EXPOSURE.columns
+    if rets.index[0] <= dates[0]:
+        raise ValueError(f"区间必须晚于第一次公布敞口的日期 {dates[0]:%Y-%m-%d}")
+    asof = dates[dates.searchsorted(rets.index, side="left") - 1]     # 严格早于当天的最近一次
+    parts = pd.DataFrame(0.0, index=rets.index, columns=CLASSES)
+    for (cls, region), proxy in PROXIES.items():
+        r = sum(share * excess[t] for t, share in proxy.items())
+        parts[cls] += OFFICIAL_EXPOSURE.loc[(cls, region)].reindex(asof).to_numpy() * r
+    parts[CASH] = cash
+    parts[RESIDUAL] = rets[FUND] - parts.sum(axis=1)
+    return carino_link(parts)
 
 
 def replica_returns(start) -> pd.DataFrame:
@@ -166,7 +241,8 @@ def main(argv=None):
 
     from .report import to_markdown
 
-    rets, cash = load_data(args.cache_dir, args.refresh)
+    rets_all, cash = load_data(args.cache_dir, args.refresh, extra=PROXY_TICKERS)
+    rets = rets_all[[FUND, *FACTORS]]
     periods = {str(y): (rets.loc[str(y)], cash.loc[str(y)]) for y in sorted(set(rets.index.year))}
     periods["全期"] = (rets, cash)
     out = {k: analyze_period(r, c) for k, (r, c) in periods.items()}
@@ -200,6 +276,30 @@ def main(argv=None):
                           for k, a in out.items()})
     print("\n" + to_markdown(stats, ""))
 
+    # ---- 官方敞口：核对估计 ----
+    official = OFFICIAL_EXPOSURE.groupby(level=0).sum().reindex(CLASSES)
+    official.loc[BONDS] = official.loc["名义国债"] + official.loc["通胀挂钩债"]
+    official.loc["总名义敞口"] = official.loc[CLASSES].sum()
+    official.columns = [f"官方 {d:%Y-%m-%d}" for d in official.columns]
+    last_year = str(rets.index[-1].year)
+    official[f"回归估计 {last_year} 全年"] = out[last_year]["exposure"].reindex(official.index)
+    official.loc["总名义敞口", f"回归估计 {last_year} 全年"] = out[last_year]["exposure"][CLASSES].sum()
+    print("\n官方公布的名义敞口 vs 回归估计：")
+    print(to_markdown(official.map(lambda v: f"{v:.0%}"), "大类"))
+
+    # ---- 持仓归因：官方敞口 × 代理资产收益，和回归法对比 ----
+    end = rets.index[-1]
+    quarters = {f"{last_year}Q3": (f"{last_year}-07-01", f"{last_year}-09-30"),
+                f"{last_year}Q4（至{end:%m-%d}）": (f"{last_year}-10-01", None)}
+    holdings = {}
+    for label, (a, b) in quarters.items():
+        holdings[f"{label} 官方敞口法"] = official_attribution(rets_all, cash, a, b)
+        holdings[f"{label} 回归法"] = regression_attribution(rets.loc[a:b], cash.loc[a:b], out[last_year]["beta"])
+    holdings = pd.DataFrame(holdings)
+    holdings.loc["ALLW 总收益"] = holdings.sum()
+    print("\n下半年两种方法的归因对比（回归法用全年 β）：")
+    print(to_markdown(holdings.map(pct), "来源"))
+
     rep = replica_returns(rets.index[0]).reindex(rets.index).fillna(0.0)
     comp = pd.concat([rets[FUND].rename("ALLW"), rep], axis=1)
     yearly = comp.groupby(comp.index.year).apply(lambda d: (1 + d).prod() - 1)
@@ -218,11 +318,13 @@ def main(argv=None):
     contrib.to_csv(outdir / "allw_attribution.csv")
     risk.to_csv(outdir / "allw_risk_share.csv")
     roll.to_csv(outdir / "allw_rolling_exposure.csv")
+    official.to_csv(outdir / "allw_official_exposure.csv")
+    holdings.to_csv(outdir / "allw_holdings_attribution.csv")
     if not args.no_plot:
         from .plot import plot_allw
 
         plot_allw(comp, roll, contrib.drop(columns="全期").drop(index="ALLW 总收益"),
-                  str(outdir / "allw.png"))
+                  str(outdir / "allw.png"), official=OFFICIAL_EXPOSURE.groupby(level=0).sum())
         print(f"\n图：{outdir / 'allw.png'}")
     print(f"数据：{outdir}/allw_*.csv")
     return out
