@@ -225,11 +225,30 @@ def test_v3_engine_subset_and_stats(data, result):
     assert 1.0 <= div["有效独立押注数"] <= 4.0 + 1e-9
 
 
+def test_v3_fixed_scale(data):
+    weekly, sig = data
+    dyn = run_v3(weekly, sig, V3Params())
+    assert dyn.scale.index.equals(dyn.weights.index) and (dyn.scale > 0).all()   # 每周都记了缩放系数
+    # 只取 1 周平均的固定缩放就是动态缩放
+    one = run_v3(weekly, sig, V3Params(scale="fixed", scale_window=1))
+    pd.testing.assert_frame_equal(one.weights, dyn.weights)
+    # 缩放前的合并仓位和缩放方式无关：从动态缩放系数倒推每周的事前波动，固定缩放就是它的滚动平均
+    fix = run_v3(weekly, sig, V3Params(scale="fixed", scale_window=8))
+    exante = 0.16 / dyn.scale
+    expected = 0.16 / exante.rolling(8, min_periods=1).mean()
+    pd.testing.assert_series_equal(fix.scale, expected, check_names=False)
+    assert not np.allclose(fix.scale.values, dyn.scale.values)
+
+
 def test_v3_params_validation():
     with pytest.raises(ValueError):
         V3Params(engines=("A", "X"))
     with pytest.raises(ValueError):
         V3Params(hedge_band=(0.5, 0.2))
+    with pytest.raises(ValueError):
+        V3Params(scale="static")
+    with pytest.raises(ValueError):
+        V3Params(scale="fixed", scale_window=0)
 
 
 def test_plot_v3_smoke(result, tmp_path):

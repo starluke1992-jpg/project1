@@ -12,6 +12,7 @@
   python -m risk_parity --strategy v2 --trend-weight 0      # V2 只保留风险平价部分
   python -m risk_parity --strategy v3 --attribution         # V3：四个收益引擎 + 等风险合成
   python -m risk_parity --strategy v3 --engines C,D         # V3 只用其中几个引擎
+  python -m risk_parity --strategy v3 --scale fixed         # V3 用固定缩放系数（过去 156 周的平均事前波动）
 """
 import argparse
 import itertools
@@ -57,12 +58,17 @@ def _main_v3(args):
     print("读取数据（第一次运行要下载一千多个期货合约，需要十几分钟；之后用缓存）……", flush=True)
     weekly, sig = load_v3_weekly(args.data_dir, args.refresh, args.cash_rate, args.tl_proxy_mult, args.foreign_lag)
     p = V3Params(target_vol=args.target_vol, halflife=args.halflife, cash_rate=args.cash_rate,
-                 engines=args.engines, buffer=args.buffer)
+                 engines=args.engines, buffer=args.buffer, scale=args.scale, scale_window=args.scale_window)
     res = run_v3(weekly, sig, p, start=args.start, end=args.end)
     f2 = lambda v: f"{v:.2f}"
     print(f"{NAMES['v3']}：" + "、".join(ENGINE_NAMES[e] for e in p.engines))
+    print("组合缩放：" + ("每周按协方差缩放到目标波动" if p.scale == "dynamic" else
+                      f"固定缩放系数（目标波动 ÷ 过去 {p.scale_window} 周事前波动的平均值）"))
     print("绩效：")
     print(format_stats(perf_stats(res)))
+    vol52 = (res.excess.rolling(52).std() * (52 ** 0.5)).dropna()
+    if len(vol52):
+        print(f"  滚动 52 周的实际波动：{vol52.min():.1%} ~ {vol52.max():.1%}（目标 {p.target_vol:.0%}）")
     print("\n逐年收益（%）：")
     print((calendar_returns(res) * 100).to_frame().T.to_string(float_format=lambda v: f"{v:+.1f}", index=False))
     print(f"\n各引擎单独运行（目标波动 {p.engine_vol:.0%}，扣各自的交易成本）：")
@@ -95,15 +101,20 @@ def _main_v3(args):
         print("  最少：" + "，".join(f"{a} {v:+.1f}" for a, v in top["累计贡献"].head(8).items()))
 
     if args.grid:
-        print("\n引擎组合与交易缓冲（同一区间，组合目标波动不变）：")
+        print("\n引擎组合、交易缓冲与缩放方式（同一区间，组合目标波动不变）：")
         rows = []
         combos = [p.engines] + [(e,) for e in p.engines] + [
             tuple(x for x in p.engines if x != e) for e in p.engines] if len(p.engines) > 1 else [p.engines]
-        specs = [(c, p.buffer) for c in combos] + [(p.engines, b) for b in (0.0, 0.1, 0.3) if b != p.buffer]
-        for eng, buf in specs:
-            r = run_v3(weekly, sig, replace(p, engines=eng, buffer=buf), start=res.nav.index[0], end=args.end)
+        other = "fixed" if p.scale == "dynamic" else "dynamic"
+        specs = ([(c, p.buffer, p.scale) for c in combos]
+                 + [(p.engines, b, p.scale) for b in (0.0, 0.1, 0.3) if b != p.buffer]
+                 + [(p.engines, p.buffer, other)])
+        for eng, buf, scale in specs:
+            r = run_v3(weekly, sig, replace(p, engines=eng, buffer=buf, scale=scale),
+                       start=res.nav.index[0], end=args.end)
             s = perf_stats(r)
-            rows.append({"引擎": "".join(eng), "缓冲": buf, "年化收益%": s["年化收益"] * 100,
+            rows.append({"引擎": "".join(eng), "缓冲": buf, "缩放": {"dynamic": "动态", "fixed": "固定"}[scale],
+                         "年化收益%": s["年化收益"] * 100,
                          "年化波动%": s["年化波动"] * 100, "夏普": s["夏普比率"], "最大回撤%": s["最大回撤"] * 100,
                          "年化换手": s["年化换手"], "年化成本%": s["年化交易成本"] * 100})
         print(pd.DataFrame(rows).to_string(index=False, float_format=f2))
@@ -111,7 +122,7 @@ def _main_v3(args):
     if args.compare:
         _print_compare(res, args.compare)
     if args.out:
-        df = pd.concat([res.nav, res.returns, res.excess, res.turnover, res.cost, res.hedge_state,
+        df = pd.concat([res.nav, res.returns, res.excess, res.turnover, res.cost, res.hedge_state, res.scale,
                         res.engine_returns.add_prefix("engine_"), res.weights.add_prefix("w_")], axis=1)
         df.index.name = "date"
         df.to_csv(args.out, float_format="%.6f")
@@ -143,6 +154,11 @@ def main(argv=None):
                     help="V3：用哪几个引擎，逗号分隔，默认 A,B,C,D")
     ap.add_argument("--buffer", type=float, default=0.2,
                     help="V3：仓位变化小于原仓位的这个比例时不交易（开仓、平仓、反向除外），默认 0.2")
+    ap.add_argument("--scale", choices=["dynamic", "fixed"], default="dynamic",
+                    help="V3：组合整体怎么缩放到目标波动。dynamic（默认）每周按协方差缩放；"
+                         "fixed 缩放系数 = 目标波动 ÷ 过去 --scale-window 周事前波动的平均值，不随单周的协方差变化")
+    ap.add_argument("--scale-window", type=int, default=156,
+                    help="V3 --scale fixed：取过去多少周事前波动的平均值（不足时用已有的全部周），默认 156")
     ap.add_argument("--trend-weight", type=float,
                     help="趋势部分的权重（0~1）：组合 = (1−θ)×风险平价 + θ×趋势。默认 V1 为 0，V2 为 0.25")
     ap.add_argument("--trend-lookbacks", type=_lookbacks, default=(4, 13, 26, 52),

@@ -26,6 +26,8 @@
 组合层
   四个引擎各自缩放到相同的事前波动，等权（等风险）相加；同一资产在不同引擎的仓位先合并成净仓位；
   再用协方差把整体缩放到 16% 的年化目标波动。仓位变化小于原仓位 20% 时不交易（开仓、平仓、反向除外）。
+  也可以用固定缩放（scale="fixed"）：缩放系数 = 16% ÷ 过去 156 周合并仓位事前波动的平均值，
+  不随单周的协方差变化（引擎之间看起来互相对冲时不会临时加杠杆）。
   成本按资产类别：股指 2bp、国债和外汇 1bp、商品 3bp、黄金 2bp、VIX 期货 10bp（每单位名义换手）。
 """
 from dataclasses import dataclass, field
@@ -100,6 +102,9 @@ class V3Params:
     hedge_band: tuple = (0.25, 0.50)  # 引擎 D：股票风险占比在这个区间内，保护从 0 线性加到满
     hedge_risk: float = 0.5           # 引擎 D：保护满仓时，VIX 期货和避险资产各占引擎 D 多少单位波动
     buffer: float = 0.2               # 交易缓冲：仓位变化小于原仓位的这个比例时不交易
+    scale: str = "dynamic"            # 组合整体的缩放："dynamic" 每周按协方差缩放到目标波动；
+                                      # "fixed" 缩放系数 = 目标波动 ÷ 过去 scale_window 周事前波动的平均值
+    scale_window: int = 156           # scale="fixed" 时取多少周的平均（不足时用已有的全部周）
     cost_bps: dict = field(default_factory=lambda: dict(COST_BPS))
     cash_rate: float = 0.016          # 人民币现金利率
     bond: str = "30y"                 # 只为和 V1 / V2 的报表兼容
@@ -112,6 +117,10 @@ class V3Params:
         lo, hi = self.hedge_band
         if not 0 <= lo < hi:
             raise ValueError("hedge_band 应满足 0 ≤ 下限 < 上限")
+        if self.scale not in ("dynamic", "fixed"):
+            raise ValueError(f"scale 只能是 dynamic 或 fixed，收到 {self.scale}")
+        if self.scale_window < 1:
+            raise ValueError("scale_window 至少 1 周")
 
 
 @dataclass
@@ -131,6 +140,7 @@ class V3Result:
     engine_weights: dict              # 各引擎在组合里的目标仓位（缩放之后、缓冲之前）
     hedge_state: pd.Series            # 引擎 D 尾部保护的强度（0 ~ 1）
     trend_weights: pd.DataFrame = None
+    scale: pd.Series = None           # 每周的缩放系数：四个引擎等权合并后的仓位乘以它，得到目标仓位
 
     @property
     def assets(self) -> tuple:
@@ -415,6 +425,7 @@ def run_v3(weekly: pd.DataFrame, sig: dict, p: V3Params = None, start=None, end=
     turnover, cost = {}, {}
     eng_w_all = {e: {} for e in p.engines}
     next_w = pd.Series(dtype=float)
+    exante, rows_k = [], {}      # 每周合并仓位（缩放前）的事前波动；每周的缩放系数
     started = False
     for i, t in enumerate(dates):
         if t < first:
@@ -447,7 +458,8 @@ def run_v3(weekly: pd.DataFrame, sig: dict, p: V3Params = None, start=None, end=
         v = ctx.vol(raw)
         if v <= 0:
             continue
-        k = p.target_vol / v
+        exante.append(v)
+        k = p.target_vol / (np.mean(exante[-p.scale_window:]) if p.scale == "fixed" else v)
         target = raw * k
         new = _buffer(target, held, p.buffer)
         new = new[new != 0]
@@ -478,6 +490,7 @@ def run_v3(weekly: pd.DataFrame, sig: dict, p: V3Params = None, start=None, end=
                 eng_prev[e] = pos
             rows_er[t1] = er
             rows_h[t1] = h
+            rows_k[t1] = k
             started = True
         else:
             next_w = new
@@ -500,7 +513,8 @@ def run_v3(weekly: pd.DataFrame, sig: dict, p: V3Params = None, start=None, end=
                     next_weights=next_w, params=p, asset_returns=R.loc[weights.index, order],
                     engine_contrib=pd.DataFrame(rows_ec).T.sort_index(),
                     engine_returns=pd.DataFrame(rows_er).T.sort_index(), engine_weights=eng_w,
-                    hedge_state=pd.Series(rows_h).sort_index().rename("hedge"))
+                    hedge_state=pd.Series(rows_h).sort_index().rename("hedge"),
+                    scale=pd.Series(rows_k).sort_index().rename("scale"))
 
 
 # ---------------------------------------------------------------- 报表
