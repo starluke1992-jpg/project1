@@ -5,6 +5,7 @@ import pandas as pd
 import pytest
 
 from risk_parity import Params, erc_weights, risk_contributions, run_backtest, target_weights
+from risk_parity.engine import estimate_cov, ewma_cov
 from risk_parity.data import daily_excess_returns, parse_sina, parse_yahoo, weekly_returns
 from risk_parity.report import compare_nav, load_nav_csv, perf_stats
 
@@ -56,21 +57,57 @@ def test_erc_diagonal_is_inverse_vol():
     assert np.allclose(w, (1 / vols) / (1 / vols).sum())
 
 
-def test_vol_target_and_leverage_cap():
+@pytest.mark.parametrize("method", ["ewma", "window"])
+def test_vol_target_and_leverage_cap(method):
     hist = make_weekly(52)[["CN_EQ", "CN_30Y", "CN_COMM", "GOLD"]]
-    S = hist.cov().values * 52
-    w = target_weights(hist, Params(target_vol=0.16, max_leverage=100))
+    p = Params(target_vol=0.16, max_leverage=100, cov_method=method)
+    S = estimate_cov(hist, p)
+    w = target_weights(hist, p)
     assert np.isclose(np.sqrt(w @ S @ w), 0.16)
-    capped = target_weights(hist, Params(target_vol=0.16, max_leverage=1.0))
+    capped = target_weights(hist, Params(target_vol=0.16, max_leverage=1.0, cov_method=method))
     assert np.isclose(np.abs(capped).sum(), 1.0)
 
 
-def test_no_lookahead():
+def test_ewma_cov_matches_pandas():
+    X = make_weekly(150)[["CN_EQ", "CN_30Y", "CN_COMM", "GOLD"]]
+    ours = ewma_cov(X.values, halflife=18)
+    ref = X.ewm(halflife=18, adjust=True).cov(bias=False).loc[X.index[-1]].values
+    assert np.allclose(ours, ref, rtol=1e-10, atol=1e-14)
+
+
+def test_ewma_cov_limits_and_recency():
+    X = make_weekly(80)[["CN_EQ", "CN_30Y", "CN_COMM", "GOLD"]].values
+    # 半衰期极长时退化为普通样本协方差
+    assert np.allclose(ewma_cov(X, halflife=1e9), np.cov(X, rowvar=False), rtol=1e-6)
+    # 同样大小的冲击，离现在越近，估出来的波动越大
+    early, late = X.copy(), X.copy()
+    early[5, 0] += 0.2
+    late[-5, 0] += 0.2
+    assert ewma_cov(late, 18)[0, 0] > 2 * ewma_cov(early, 18)[0, 0]
+    assert np.linalg.eigvalsh(ewma_cov(X, 18)).min() > 0
+
+
+def test_ewma_has_no_window_cliff():
+    """等权窗口里大冲击移出窗口的那一周仓位会跳，指数加权不会。"""
+    weekly = make_weekly(260)
+    t = weekly.index[100]
+    weekly.loc[t, "CN_30Y"] = -0.08  # 一次很大的债券冲击
+    jump = {}
+    for method in ("window", "ewma"):
+        w = run_backtest(weekly, Params(cov_method=method)).weights["BOND"]
+        exit_week = weekly.index[100 + 53]  # 等权 52 周窗口里，这一周开始不再包含冲击
+        jump[method] = abs(w.loc[exit_week] - w.shift(1).loc[exit_week])
+    assert jump["ewma"] < jump["window"] / 3
+
+
+@pytest.mark.parametrize("method", ["ewma", "window"])
+def test_no_lookahead(method):
     weekly = make_weekly()
     shocked = weekly.copy()
     t = weekly.index[120]
     shocked.loc[t] = shocked.loc[t] * 40  # 只改第 120 周的收益
-    a, b = run_backtest(weekly), run_backtest(shocked)
+    p = Params(cov_method=method)
+    a, b = run_backtest(weekly, p), run_backtest(shocked, p)
     # 第 120 周持有的仓位在这一周开始前就定了，不应该受这一周收益的影响
     pd.testing.assert_frame_equal(a.weights.loc[:t], b.weights.loc[:t])
     nxt = weekly.index[121]

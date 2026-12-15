@@ -45,9 +45,10 @@ def plot_backtest(res: BacktestResult, path: str, title: str = None):
     fig.subplots_adjust(left=0.07, right=0.84, top=0.85, bottom=0.07, hspace=0.25)
     fig.text(0.07, 0.95, title or "中国四资产风险平价（V1）回测", fontsize=14, color=TEXT, weight="bold")
     bond = "30年国债期货" if p.bond == "30y" else "10年国债期货"
+    cov = f"指数加权协方差（半衰期 {p.halflife:g} 周）" if p.cov_method == "ewma" else f"{p.cov_window} 周等权协方差"
     fig.text(0.07, 0.905,
              f"A股 / {bond} / 商品篮子 / 黄金，{'等风险贡献' if p.weighting == 'erc' else '反波动率'}，"
-             f"目标波动 {p.target_vol:.0%}，{p.cov_window} 周协方差，每周调仓，成本 {p.cost_bps:g}bp/换手，"
+             f"目标波动 {p.target_vol:.0%}，{cov}，每周调仓，成本 {p.cost_bps:g}bp/换手，"
              f"现金 {p.cash_rate:.1%}；未计管理费",
              fontsize=8.8, color=TEXT2)
     for ax in (a1, a2):

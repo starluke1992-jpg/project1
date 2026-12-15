@@ -27,6 +27,7 @@ def perf_stats(res: BacktestResult) -> dict:
         "卡玛比率": cagr / abs(dd.min()) if dd.min() < 0 else np.nan,
         "平均总杠杆": res.weights.abs().sum(axis=1).mean(),
         "年化换手": res.turnover.sum() / years,
+        "单周最大仓位变化": res.weights.diff().abs().max().max(),
         "年化交易成本": res.cost.sum() / years,
     }
 
@@ -37,7 +38,7 @@ def format_stats(stats: dict) -> str:
     for k, v in stats.items():
         if k in pct:
             v = f"{v:+.2%}" if k != "年化波动" else f"{v:.2%}"
-        elif k == "年化换手" or k == "平均总杠杆":
+        elif k in ("年化换手", "平均总杠杆", "单周最大仓位变化"):
             v = f"{v:.2f} 倍"
         elif isinstance(v, float):
             v = f"{v:.2f}"

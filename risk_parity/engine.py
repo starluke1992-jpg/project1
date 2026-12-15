@@ -1,8 +1,9 @@
-"""回测引擎：每周用过去 N 周的协方差做等风险贡献（ERC），再整体缩放到目标波动。
+"""回测引擎：每周用过去的周收益估计协方差（默认指数加权），做等风险贡献（ERC），再整体缩放到目标波动。
 
 时间约定：第 t 周持有的仓位，只用第 t 周之前（截至上周五收盘）的数据计算，
 第 t 周的收益 = 仓位 · 第 t 周各资产超额收益 − 调仓成本 + 现金收益。
 """
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -12,12 +13,15 @@ ASSETS = ("CN_EQ", "BOND", "CN_COMM", "GOLD")
 LABELS = {"CN_EQ": "A股(沪深300)", "BOND": "国债期货", "CN_COMM": "商品篮子", "GOLD": "黄金"}
 BOND_COLUMNS = {"30y": "CN_30Y", "10y": "CN_10Y"}
 WEEKS = 52
+EWMA_HALFLIVES = 8  # 指数加权时最多回看 8 个半衰期（更早的数据权重合计不到 0.4%）
 
 
 @dataclass
 class Params:
     target_vol: float = 0.16        # 年化目标波动（事前）；原文给了 16% 和 8% 两档
-    cov_window: int = 52            # 协方差回看周数
+    cov_method: str = "ewma"        # "ewma" 指数加权；"window" 等权滚动窗口
+    halflife: float = 18.0          # 指数加权的半衰期（周）。18 周与 52 周等权窗口的平均数据年龄相同（约 25.5 周）
+    cov_window: int = 52            # 等权窗口的长度（周）；指数加权时是开始交易前至少需要的周数
     max_leverage: float = 6.0       # 总杠杆（各资产名义仓位绝对值之和）上限
     cost_bps: float = 5.0           # 每单位换手的交易成本（基点）
     weighting: str = "erc"          # "erc" 等风险贡献；"invvol" 简单反波动率（忽略相关性）
@@ -53,9 +57,42 @@ def risk_contributions(w, cov) -> np.ndarray:
     return w * m / (w @ m)
 
 
+def ewma_cov(X, halflife: float) -> np.ndarray:
+    """指数加权协方差（按行从旧到新排列，最新一行权重最大）。
+
+    权重 ∝ λ^k，k 是距最新一行的周数，λ = 0.5^(1/半衰期)；先减去加权均值，
+    再除以 1 − Σw²（w 为归一化权重）做无偏修正。所有权重相同时就是普通的样本协方差，
+    结果与 pandas 的 ewm(halflife=..., adjust=True).cov(bias=False) 一致。
+    """
+    X = np.asarray(X, dtype=float)
+    lam = 0.5 ** (1.0 / halflife)
+    w = lam ** np.arange(len(X) - 1, -1, -1)
+    w /= w.sum()
+    Xc = X - w @ X
+    return (Xc * w[:, None]).T @ Xc / (1.0 - w @ w)
+
+
+def lookback_weeks(p: Params) -> int:
+    """估计协方差时最多用多少周的数据。"""
+    if p.cov_method == "window":
+        return p.cov_window
+    if p.cov_method == "ewma":
+        return max(p.cov_window, math.ceil(EWMA_HALFLIVES * p.halflife))
+    raise ValueError(f"未知的 cov_method：{p.cov_method}")
+
+
+def estimate_cov(hist: pd.DataFrame, p: Params) -> np.ndarray:
+    """年化协方差。hist：估计用的周度超额收益，按时间从旧到新。"""
+    if p.cov_method == "window":
+        return hist.iloc[-p.cov_window:].cov().values * WEEKS
+    if p.cov_method == "ewma":
+        return ewma_cov(hist.values, p.halflife) * WEEKS
+    raise ValueError(f"未知的 cov_method：{p.cov_method}")
+
+
 def target_weights(hist: pd.DataFrame, p: Params) -> np.ndarray:
-    """hist：过去 cov_window 周的周度超额收益（列顺序同 ASSETS）。返回占净值的名义仓位。"""
-    S = hist.cov().values * WEEKS
+    """hist：建仓前的周度超额收益（列顺序同 ASSETS）。返回占净值的名义仓位。"""
+    S = estimate_cov(hist, p)
     if p.weighting == "erc":
         w = erc_weights(S, p.budgets)
     elif p.weighting == "invvol":
@@ -97,7 +134,8 @@ def run_backtest(weekly: pd.DataFrame, p: Params = None, start=None, end=None) -
     R = asset_returns(weekly, p.bond)
     if end is not None:
         R = R[R.index <= pd.Timestamp(end)]
-    L = p.cov_window
+    L = p.cov_window          # 开始交易前至少需要的周数
+    lb = lookback_weeks(p)    # 估计协方差最多回看的周数
     if len(R) <= L:
         raise ValueError(f"数据只有 {len(R)} 周，不够 {L} 周的协方差窗口")
     first = L if start is None else max(L, int(np.searchsorted(R.index, pd.Timestamp(start), side="right")))
@@ -108,7 +146,7 @@ def run_backtest(weekly: pd.DataFrame, p: Params = None, start=None, end=None) -
     W, C, turn, cost = [], [], [], []
     w_prev = np.zeros(n)  # 第一周从空仓建仓，建仓也计成本
     for i in range(first, len(R)):
-        w = target_weights(R.iloc[i - L:i], p)
+        w = target_weights(R.iloc[max(0, i - lb):i], p)
         t = np.abs(w - w_prev).sum()
         W.append(w)
         C.append(w * R.iloc[i].values)
@@ -124,5 +162,5 @@ def run_backtest(weekly: pd.DataFrame, p: Params = None, start=None, end=None) -
     excess = (contrib.sum(axis=1) - cost).rename("excess")
     returns = (excess + p.cash_rate / WEEKS).rename("return")
     nav = pd.concat([pd.Series([1.0], index=[R.index[first - 1]]), (1 + returns).cumprod()]).rename("nav")
-    next_w = pd.Series(target_weights(R.iloc[len(R) - L:], p), index=ASSETS, name="next_weights")
+    next_w = pd.Series(target_weights(R.iloc[max(0, len(R) - lb):], p), index=ASSETS, name="next_weights")
     return BacktestResult(nav, returns, excess, weights, contrib, turnover, cost, next_w, p)

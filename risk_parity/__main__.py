@@ -2,7 +2,8 @@
 
   python -m risk_parity                                     # 默认参数（V1），从数据允许的最早一周开始
   python -m risk_parity --start 2022-07-15 --plot v1.png    # 指定建仓日并画图
-  python -m risk_parity --bond 10y --cov-window 26          # 换成10年国债期货、26周协方差
+  python -m risk_parity --bond 10y --halflife 26            # 换成10年国债期货、半衰期26周
+  python -m risk_parity --cov window                        # 改回 52 周等权窗口的协方差
   python -m risk_parity --grid                              # 参数稳健性表
   python -m risk_parity --compare my_nav.csv                # 与任意净值序列（date,nav）对比
   python -m risk_parity --capital 5000000                   # 按最新目标仓位折算名义金额和期货手数
@@ -23,7 +24,11 @@ def main(argv=None):
     ap.add_argument("--start", help="建仓日（净值=1），默认数据允许的最早一周")
     ap.add_argument("--end", help="最后一周（含），默认最近一个完整的周")
     ap.add_argument("--target-vol", type=float, default=0.16, help="年化目标波动，默认 0.16")
-    ap.add_argument("--cov-window", type=int, default=52, help="协方差回看周数，默认 52")
+    ap.add_argument("--cov", choices=["ewma", "window"], default="ewma",
+                    help="协方差估计：ewma 指数加权（默认）/ window 等权滚动窗口")
+    ap.add_argument("--halflife", type=float, default=18.0, help="指数加权的半衰期（周），默认 18")
+    ap.add_argument("--cov-window", type=int, default=52,
+                    help="等权窗口长度（周）；指数加权时是开始交易前至少需要的周数。默认 52")
     ap.add_argument("--bond", choices=["30y", "10y"], default="30y", help="国债期货：30年 TL 或 10年 T")
     ap.add_argument("--weighting", choices=["erc", "invvol"], default="erc", help="等风险贡献 / 反波动率")
     ap.add_argument("--max-leverage", type=float, default=6.0, help="总杠杆上限，默认 6")
@@ -41,7 +46,8 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     weekly, px = load_weekly(args.data_dir, args.refresh, args.cash_rate, args.tl_proxy_mult)
-    p = Params(target_vol=args.target_vol, cov_window=args.cov_window, max_leverage=args.max_leverage,
+    p = Params(target_vol=args.target_vol, cov_method=args.cov, halflife=args.halflife,
+               cov_window=args.cov_window, max_leverage=args.max_leverage,
                cost_bps=args.cost_bps, weighting=args.weighting, cash_rate=args.cash_rate, bond=args.bond)
     res = run_backtest(weekly, p, start=args.start, end=args.end)
 
@@ -56,11 +62,15 @@ def main(argv=None):
     if args.grid:
         print("\n参数稳健性（同一区间）：")
         rows = []
-        for L, bond, wt in itertools.product((26, 52), ("30y", "10y"), ("erc", "invvol")):
-            s = perf_stats(run_backtest(weekly, replace(p, cov_window=L, bond=bond, weighting=wt),
-                                        start=res.nav.index[0], end=args.end))
-            rows.append({"协方差窗口": L, "国债": bond, "权重": wt, "年化收益%": s["年化收益"] * 100,
-                         "年化波动%": s["年化波动"] * 100, "夏普": s["夏普比率"], "最大回撤%": s["最大回撤"] * 100})
+        specs = [("ewma", 9), ("ewma", 18), ("ewma", 26), ("window", 26), ("window", 52)]
+        for (method, n), bond, wt in itertools.product(specs, ("30y", "10y"), ("erc", "invvol")):
+            q = replace(p, cov_method=method, bond=bond, weighting=wt,
+                        **({"halflife": n} if method == "ewma" else {"cov_window": n}))
+            s = perf_stats(run_backtest(weekly, q, start=res.nav.index[0], end=args.end))
+            rows.append({"协方差": f"指数加权 半衰期{n}周" if method == "ewma" else f"等权 {n}周", "国债": bond,
+                         "权重": wt, "年化收益%": s["年化收益"] * 100, "年化波动%": s["年化波动"] * 100,
+                         "夏普": s["夏普比率"], "最大回撤%": s["最大回撤"] * 100, "年化换手": s["年化换手"],
+                         "单周最大仓位变化": s["单周最大仓位变化"]})
         print(pd.DataFrame(rows).to_string(index=False, float_format=lambda v: f"{v:.2f}"))
 
     if args.compare:
