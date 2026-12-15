@@ -2,6 +2,8 @@
 
 > 本仓库另有 **桥水全天候（四象限风险平价）回测**，分美股 ETF 和 A 股 ETF 两套：
 > `python -m all_weather --market us|cn`，方法、结果和局限见 [docs/all_weather.md](docs/all_weather.md)。
+> 以及 **ALLW（SPDR Bridgewater All Weather ETF）的资产配置估计与业绩归因**：
+> `python -m all_weather.allw`，见 [docs/allw_attribution.md](docs/allw_attribution.md)。
 
 截图里的 开多 / 开空 / 平仓 信号可以用代码实现。这个仓库把截图上的每个指标和信号规则反推了出来，
 用 Python 实现，另有 **通达信** 和 **文华财经** 公式版本（见 [formulas/](formulas/README.md)），
