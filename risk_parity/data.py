@@ -4,6 +4,8 @@
 - Yahoo Finance（v8 chart 接口）：沪深300ETF、黄金ETF、三只商品ETF，用复权价
 - 新浪期货（主力连续合约日线）：30年国债期货 TL0、10年国债期货 T0；
   折算期货手数（--capital）时另外取 IF0、AU0 的最新价
+- V2 另外用 Yahoo Finance 的海外数据：SPY、INDA、TLT、IEF、DBC（复权价）、日经225指数，
+  以及 13 周美国国债收益率（^IRX，美元现金利率）
 
 下载结果按 date,close 缓存成 CSV，默认放在 data/cache/（已在 .gitignore 里排除，不随仓库分发）。
 """
@@ -32,7 +34,23 @@ SOURCES = {
 }
 EXTRA = {"IF": ("sina", "IF0"), "AU": ("sina", "AU0")}  # 只在折算期货手数时用
 
-TRADING_DAYS = 244  # A股一年大约的交易日数，用来把年化现金利率摊到每天
+# V2（全球）另外需要的数据
+GLOBAL_SOURCES = {
+    "US_EQ": ("yahoo", "SPY"),      # 标普500 ETF
+    "JP_EQ": ("yahoo", "^N225"),    # 日经225指数（日元价格指数）
+    "IN_EQ": ("yahoo", "INDA"),     # MSCI印度 ETF（美元计价）
+    "US_30Y": ("yahoo", "TLT"),     # 20年以上美国国债 ETF
+    "US_10Y": ("yahoo", "IEF"),     # 7-10年美国国债 ETF
+    "GL_COMM": ("yahoo", "DBC"),    # 全球商品期货 ETF
+    "USD_CASH": ("yahoo", "^IRX"),  # 13周美国国债收益率（%），当作美元现金利率
+}
+# 在美国上市、以美元计价的 ETF：超额收益 = 收益 − 美元现金收益
+USD_ETFS = ("US_EQ", "IN_EQ", "US_30Y", "US_10Y", "GL_COMM")
+# 收盘时间晚于 A股收盘（北京时间 15:00）的资产，用前一个交易日的收盘价（见 daily_excess_returns）
+LATE_CLOSE = USD_ETFS
+
+TRADING_DAYS = 244     # A股一年大约的交易日数，用来把年化现金利率摊到每天
+US_TRADING_DAYS = 252  # 美股一年大约的交易日数
 
 
 def yahoo_url(ticker: str) -> str:
@@ -100,13 +118,22 @@ def load_prices(cache_dir=DEFAULT_CACHE, refresh: bool = False, sources=None) ->
     return pd.DataFrame(cols).sort_index()
 
 
-def daily_excess_returns(px: pd.DataFrame, cash_rate: float = 0.016, tl_proxy_mult: float = 2.3) -> pd.DataFrame:
+def daily_excess_returns(px: pd.DataFrame, cash_rate: float = 0.016, tl_proxy_mult: float = 2.3,
+                         foreign_lag: int = 1) -> pd.DataFrame:
     """日度超额收益（相对现金）。
 
     - ETF：日收益减去现金收益（cash_rate / 244）
     - 国债期货：期货收益本身就是超额收益，不再减现金
     - 30年国债期货上市（2023-04-21）之前没有数据，用 10年国债期货收益 × tl_proxy_mult 近似（久期之比）
     - 商品篮子：三只商品ETF超额收益的等权平均（某只还没上市时用其余几只）
+
+    px 里有 V2 的海外数据（GLOBAL_SOURCES）时，再加上这几列：
+    - 美国上市的 ETF（US_EQ、IN_EQ、US_30Y、US_10Y、GL_COMM）：日收益减去美元现金收益（^IRX / 252），
+      相当于用美元融资持有（期货的收益也是这个口径）
+    - 日经225（JP_EQ）：日元价格指数的收益直接当作超额收益（日元利率接近 0，不含约 2% 的股息，略偏保守）
+    - 美国收盘在北京时间次日凌晨，A股周五收盘时只知道美国周四的收盘价。所以这几只 ETF 的日期
+      往后挪 foreign_lag 个工作日（周四的收盘算到周五），周度收益就是“上周四 → 本周四”，
+      和 A股收盘时能看到的信息一致。foreign_lag=0 时不挪
     """
     cash_d = cash_rate / TRADING_DAYS
 
@@ -120,7 +147,21 @@ def daily_excess_returns(px: pd.DataFrame, cash_rate: float = 0.016, tl_proxy_mu
     t, tl = ret("T"), ret("TL")
     out["CN_10Y"] = t
     out["CN_30Y"] = tl.where(tl.notna(), tl_proxy_mult * t)
-    return out
+    if "USD_CASH" not in px:
+        return out
+
+    usd = px["USD_CASH"].dropna() / 100 / US_TRADING_DAYS
+    extra = {}
+    for c in GLOBAL_SOURCES:
+        if c == "USD_CASH" or c not in px:
+            continue
+        r = px[c].dropna().pct_change()
+        if c in USD_ETFS:
+            r = r - usd.reindex(r.index, method="ffill")
+        if c in LATE_CLOSE and foreign_lag:
+            r.index = r.index + pd.offsets.BDay(foreign_lag)
+        extra[c] = r
+    return out.join(pd.DataFrame(extra), how="outer")
 
 
 def weekly_returns(daily: pd.DataFrame, drop_partial_last: bool = True) -> pd.DataFrame:
@@ -135,7 +176,11 @@ def weekly_returns(daily: pd.DataFrame, drop_partial_last: bool = True) -> pd.Da
 
 
 def load_weekly(cache_dir=DEFAULT_CACHE, refresh: bool = False, cash_rate: float = 0.016,
-                tl_proxy_mult: float = 2.3):
-    """下载（或读缓存）→ 日度超额收益 → 周度超额收益。返回 (周收益, 价格)。"""
-    px = load_prices(cache_dir, refresh)
-    return weekly_returns(daily_excess_returns(px, cash_rate, tl_proxy_mult)), px
+                tl_proxy_mult: float = 2.3, strategy: str = "v1", foreign_lag: int = 1):
+    """下载（或读缓存）→ 日度超额收益 → 周度超额收益。返回 (周收益, 价格)。
+
+    strategy="v2" 时另外下载海外数据（GLOBAL_SOURCES）。
+    """
+    sources = SOURCES if strategy == "v1" else {**SOURCES, **GLOBAL_SOURCES}
+    px = load_prices(cache_dir, refresh, sources)
+    return weekly_returns(daily_excess_returns(px, cash_rate, tl_proxy_mult, foreign_lag)), px

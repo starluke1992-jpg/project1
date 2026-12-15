@@ -8,6 +8,8 @@
   python -m risk_parity --grid                              # 参数稳健性表
   python -m risk_parity --compare my_nav.csv                # 与任意净值序列（date,nav）对比
   python -m risk_parity --capital 5000000                   # 按最新目标仓位折算名义金额和期货手数
+  python -m risk_parity --strategy v2                       # V2：全球九资产风险平价 + 趋势跟踪
+  python -m risk_parity --strategy v2 --trend-weight 0      # V2 只保留风险平价部分
 """
 import argparse
 import itertools
@@ -16,13 +18,34 @@ from dataclasses import replace
 import pandas as pd
 
 from .data import DEFAULT_CACHE, EXTRA, load_series, load_weekly
-from .engine import LABELS, Params, run_backtest
-from .report import (attribution, compare_nav, format_stats, load_nav_csv, perf_stats, position_sizing,
-                     yearly_table)
+from .engine import Params, run_backtest
+from .report import (attribution, compare_nav, format_stats, grouped_attribution, load_nav_csv, perf_stats,
+                     position_sizing, yearly_table)
+
+NAMES = {"v1": "中国四资产风险平价（V1）", "v2": "全球风险平价 + 趋势跟踪（V2）"}
+
+
+def _lookbacks(text: str) -> tuple:
+    try:
+        out = tuple(int(x) for x in text.split(","))
+    except ValueError:
+        raise argparse.ArgumentTypeError("回看期写成用逗号分隔的周数，如 4,13,26,52")
+    if not out or min(out) < 1:
+        raise argparse.ArgumentTypeError("回看期至少 1 周")
+    return out
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="python -m risk_parity", description="中国四资产风险平价（V1）回测")
+    ap = argparse.ArgumentParser(prog="python -m risk_parity",
+                                 description="风险平价回测：V1 中国四资产 / V2 全球风险平价 + 趋势跟踪")
+    ap.add_argument("--strategy", choices=["v1", "v2"], default="v1",
+                    help="v1 中国四资产风险平价（默认）；v2 全球九资产风险平价 + 趋势跟踪")
+    ap.add_argument("--trend-weight", type=float,
+                    help="趋势部分的权重（0~1）：组合 = (1−θ)×风险平价 + θ×趋势。默认 V1 为 0，V2 为 0.5")
+    ap.add_argument("--trend-lookbacks", type=_lookbacks, default=(4, 13, 26, 52),
+                    help="趋势信号的回看期（周），逗号分隔，默认 4,13,26,52")
+    ap.add_argument("--foreign-lag", type=int, default=1,
+                    help="V2：美国上市的 ETF 用前几个交易日的收盘价（美国收盘晚于 A股），默认 1")
     ap.add_argument("--start", help="建仓日（净值=1），默认数据允许的最早一周")
     ap.add_argument("--end", help="最后一周（含），默认最近一个完整的周")
     ap.add_argument("--target-vol", type=float, default=0.16, help="年化目标波动，默认 0.16")
@@ -48,26 +71,37 @@ def main(argv=None):
     ap.add_argument("--capital", type=float, help="账户规模（元）：按最新目标仓位折算名义金额和期货手数")
     args = ap.parse_args(argv)
 
-    weekly, px = load_weekly(args.data_dir, args.refresh, args.cash_rate, args.tl_proxy_mult)
+    weekly, px = load_weekly(args.data_dir, args.refresh, args.cash_rate, args.tl_proxy_mult,
+                             args.strategy, args.foreign_lag)
     p = Params(target_vol=args.target_vol, cov_method=args.cov, halflife=args.halflife,
                cov_window=args.cov_window, max_leverage=args.max_leverage,
-               cost_bps=args.cost_bps, weighting=args.weighting, cash_rate=args.cash_rate, bond=args.bond)
+               cost_bps=args.cost_bps, weighting=args.weighting, cash_rate=args.cash_rate, bond=args.bond,
+               strategy=args.strategy, trend_weight=args.trend_weight, trend_lookbacks=args.trend_lookbacks)
     res = run_backtest(weekly, p, start=args.start, end=args.end)
+    labels = res.labels
 
+    print(f"{NAMES[p.strategy]}" + (f"，趋势权重 {p.trend_weight:g}" if p.trend_weight > 0 else ""))
     print("绩效：")
     print(format_stats(perf_stats(res)))
     print("\n逐年（收益%；平均名义仓位，倍）：")
     print(yearly_table(res).to_string(float_format=lambda v: f"{v:.2f}"))
     print(f"\n下一周目标仓位（用截至 {res.weights.index[-1]:%Y-%m-%d} 的数据）：")
-    print("  " + "，".join(f"{LABELS[a]} {w:.2f} 倍" for a, w in res.next_weights.items())
+    print("  " + "，".join(f"{labels[a]} {w:.2f} 倍" for a, w in res.next_weights.items())
           + f"；总杠杆 {res.next_weights.abs().sum():.2f} 倍")
 
     if args.attribution:
         summary, yearly = attribution(res)
         print("\n收益归因（每周各项收益 × 上周末净值，以期初 1 元计；累计贡献单位为百分点，各项加总 = 总收益）：")
         print(summary.to_string(float_format=lambda v: f"{v:.2f}", na_rep=""))
-        print("\n逐年归因（各项当年赚的钱 ÷ 年初净值，%；加总 = 当年收益）：")
-        print(yearly.to_string(float_format=lambda v: f"{v:+.2f}"))
+        if p.strategy == "v1":
+            print("\n逐年归因（各项当年赚的钱 ÷ 年初净值，%；加总 = 当年收益）：")
+            print(yearly.to_string(float_format=lambda v: f"{v:+.2f}"))
+        else:
+            print("\n逐年归因·按资产类别（各项当年赚的钱 ÷ 年初净值，%；加总 = 当年收益；“全程”为累计贡献，百分点）：")
+            print(grouped_attribution(res, "class").to_string(float_format=lambda v: f"{v:+.2f}"))
+        if p.trend_weight > 0:
+            print("\n逐年归因·风险平价部分 vs 趋势部分（口径同上）：")
+            print(grouped_attribution(res, "sleeve").to_string(float_format=lambda v: f"{v:+.2f}"))
 
     if args.grid:
         print("\n参数稳健性（同一区间）：")
@@ -82,6 +116,16 @@ def main(argv=None):
                          "夏普": s["夏普比率"], "最大回撤%": s["最大回撤"] * 100, "年化换手": s["年化换手"],
                          "单周最大仓位变化": s["单周最大仓位变化"]})
         print(pd.DataFrame(rows).to_string(index=False, float_format=lambda v: f"{v:.2f}"))
+        if p.strategy == "v2":
+            print("\n趋势权重（其余参数同上面的设定）：")
+            rows = []
+            for tw in (0.0, 0.25, 0.5, 0.75, 1.0):
+                r = run_backtest(weekly, replace(p, trend_weight=tw), start=res.nav.index[0], end=args.end)
+                s = perf_stats(r)
+                rows.append({"趋势权重": tw, "年化收益%": s["年化收益"] * 100, "年化波动%": s["年化波动"] * 100,
+                             "夏普": s["夏普比率"], "最大回撤%": s["最大回撤"] * 100, "平均总杠杆": s["平均总杠杆"],
+                             "年化换手": s["年化换手"]})
+            print(pd.DataFrame(rows).to_string(index=False, float_format=lambda v: f"{v:.2f}"))
 
     if args.compare:
         stats, hy = compare_nav(res, load_nav_csv(args.compare))
@@ -113,7 +157,7 @@ def main(argv=None):
     if args.plot:
         from .plot import plot_backtest
 
-        plot_backtest(res, args.plot)
+        plot_backtest(res, args.plot, title=f"{NAMES[p.strategy]}回测")
         print(f"图已保存：{args.plot}")
 
 

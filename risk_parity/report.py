@@ -2,7 +2,7 @@
 import numpy as np
 import pandas as pd
 
-from .engine import ASSETS, LABELS, WEEKS, BacktestResult
+from .engine import CLASS_ORDER, CLASSES, WEEKS, BacktestResult
 
 # 合约乘数：国债期货面值 100 万元、按每百元面值报价 → 每点 1 万元；IF 每点 300 元；黄金每手 1000 克
 CONTRACTS = {"TL": 10000, "T": 10000, "IF": 300, "AU": 1000}
@@ -54,7 +54,7 @@ def calendar_returns(res: BacktestResult) -> pd.Series:
 def yearly_table(res: BacktestResult) -> pd.DataFrame:
     """每年：收益（%）和各资产的平均名义仓位（倍）。各资产贡献了多少收益见 attribution()。"""
     y = res.weights.index.year
-    w = res.weights.groupby(y).mean().rename(columns=lambda c: f"仓位·{LABELS[c]}")
+    w = res.weights.groupby(y).mean().rename(columns=lambda c: f"仓位·{res.labels[c]}")
     out = pd.concat([calendar_returns(res) * 100, w], axis=1)
     out.index.name = "年份"
     return out.rename(columns={"收益": "收益%"})
@@ -72,20 +72,21 @@ def attribution(res: BacktestResult):
       以及累计贡献里“按平均仓位持有”和“仓位变动”各占多少
     - 逐年表：每年各项赚的钱 ÷ 年初净值（%），加总 = 当年收益
     """
-    names = [LABELS[a] for a in ASSETS]
-    contrib = res.contrib[list(ASSETS)]
-    comp = contrib.rename(columns=LABELS)
+    assets, labels = list(res.assets), res.labels
+    names = [labels[a] for a in assets]
+    contrib = res.contrib[assets]
+    comp = contrib.rename(columns=labels)
     comp["现金"] = res.params.cash_rate / WEEKS
     comp["成本"] = -res.cost
     nav_prev = res.nav.shift(1).reindex(comp.index)
     pnl = comp.mul(nav_prev, axis=0)
     total = res.nav.iloc[-1] - 1
 
-    R = res.asset_returns[list(ASSETS)]
+    R = res.asset_returns[assets]
     gross = contrib.sum(axis=1)
     static = (R * res.weights.mean()).mul(nav_prev, axis=0).sum()
     rows = {}
-    for a, nm in zip(ASSETS, names):
+    for a, nm in zip(assets, names):
         rows[nm] = {
             "累计贡献": pnl[nm].sum() * 100,
             "占总收益%": pnl[nm].sum() / total * 100 if total else np.nan,
@@ -109,6 +110,38 @@ def attribution(res: BacktestResult):
     return summary, yearly
 
 
+def grouped_attribution(res: BacktestResult, by: str = "class") -> pd.DataFrame:
+    """把各资产的贡献加总成几组，口径同 attribution()。
+
+    by="class"：按资产类别（股票 / 债券 / 商品 / 黄金）
+    by="sleeve"：按策略的两部分（风险平价 / 趋势）。每周的仓位拆成两部分（见 BacktestResult.trend_weights），
+                 各自乘以资产收益
+
+    返回的表：每年各项赚的钱 ÷ 年初净值（%），加总 = 当年收益；最后一行“全程”是累计贡献
+    （百分点，以期初 1 元计，加总 = 总收益）。
+    """
+    R = res.asset_returns[list(res.assets)]
+    if by == "class":
+        comp = res.contrib.T.groupby(lambda a: CLASSES[a]).sum().T
+        comp = comp[[c for c in CLASS_ORDER if c in comp]]
+    elif by == "sleeve":
+        tw = res.trend_weights if res.trend_weights is not None else res.weights * 0
+        comp = pd.DataFrame({"风险平价": ((res.weights - tw) * R).sum(axis=1), "趋势": (tw * R).sum(axis=1)})
+    else:
+        raise ValueError(f"未知的 by：{by}")
+    comp["现金"] = res.params.cash_rate / WEEKS
+    comp["成本"] = -res.cost
+    nav_prev = res.nav.shift(1).reindex(comp.index)
+    pnl = comp.mul(nav_prev, axis=0)
+    y = comp.index.year
+    out = pnl.groupby(y).sum().div(nav_prev.groupby(y).first(), axis=0) * 100
+    out.index = out.index.astype(str)
+    out.loc["全程"] = pnl.sum() * 100
+    out["合计"] = out.sum(axis=1)
+    out.index.name = "年份"
+    return out
+
+
 def load_nav_csv(path) -> pd.Series:
     """读取净值 CSV：列名 date/nav 或 日期/净值；否则取前两列。UTF-8 / GBK 都可以。"""
     try:
@@ -123,10 +156,22 @@ def load_nav_csv(path) -> pd.Series:
 
 
 def compare_nav(res: BacktestResult, nav: pd.Series):
-    """把任意净值序列转成周度超额收益，与策略对比。返回 (统计 dict, 半年度收益表)。"""
+    """把任意净值序列转成周度超额收益，与策略对比。返回 (统计 dict, 半年度收益表)。
+
+    净值按周五归周（一周取最后一个净值）。对比序列缺了某几周（比如长假那周没有公布净值）时，
+    缺口后的那个收益跨了几周，策略这边也把同样几周的收益复利起来再比。
+    """
     cash_w = res.params.cash_rate / WEEKS
-    other = (nav.resample("W-FRI").last().dropna().pct_change() - cash_w).dropna()
-    j = pd.concat([res.excess.rename("策略"), other.rename("对比")], axis=1, join="inner").dropna()
+    o = nav.resample("W-FRI").last().dropna()
+    o = o[(o.index >= res.nav.index[0]) & (o.index <= res.nav.index[-1])]
+    ex_idx = (1 + res.excess).cumprod()
+    ex_idx = pd.concat([pd.Series([1.0], index=[res.nav.index[0]]), ex_idx])
+    s_at = ex_idx.reindex(o.index)
+    n = pd.Series(np.searchsorted(ex_idx.index, o.index), index=o.index).diff()  # 每个区间跨了几周
+    other = o / o.shift(1) - 1 - cash_w * n
+    strat = s_at / s_at.shift(1) - 1
+    j = pd.concat([strat.rename("策略"), other.rename("对比")], axis=1).dropna()
+    n = n.reindex(j.index)
     if len(j) < 20:
         raise ValueError(f"重叠的周数只有 {len(j)} 周，太少")
     blocks = np.arange(len(j)) // 4
@@ -137,7 +182,7 @@ def compare_nav(res: BacktestResult, nav: pd.Series):
     resid = y - X @ coef
     se = np.sqrt(resid @ resid / (len(y) - 2) * np.linalg.inv(X.T @ X)[0, 0])
     stats = {
-        "重叠区间": f"{j.index[0]:%Y-%m-%d} ~ {j.index[-1]:%Y-%m-%d}（{len(j)} 周）",
+        "重叠区间": f"{j.index[0]:%Y-%m-%d} ~ {j.index[-1]:%Y-%m-%d}（{int(n.sum())} 周）",
         "周度相关系数": j.corr().iloc[0, 1],
         "4周相关系数": j4.corr().iloc[0, 1],
         "对比序列对策略的 beta": coef[1],
@@ -148,7 +193,7 @@ def compare_nav(res: BacktestResult, nav: pd.Series):
         "策略夏普": j["策略"].mean() / j["策略"].std() * np.sqrt(WEEKS),
         "对比序列夏普": j["对比"].mean() / j["对比"].std() * np.sqrt(WEEKS),
     }
-    tot = j + cash_w
+    tot = j.add(cash_w * n, axis=0)
     half = np.where(tot.index.month <= 6, "H1", "H2")
     hy = (1 + tot).groupby([tot.index.year, half]).prod() - 1
     hy["差值（对比−策略）"] = hy["对比"] - hy["策略"]
@@ -156,14 +201,23 @@ def compare_nav(res: BacktestResult, nav: pd.Series):
     return stats, hy * 100
 
 
-def position_sizing(res: BacktestResult, capital: float, prices: dict) -> pd.DataFrame:
-    """按最新目标仓位把账户规模折算成名义金额，并给出期货的参考手数。
+FOREIGN_REF = {
+    "US_EQ": "SPY，或标普500股指期货",
+    "JP_EQ": "日经225股指期货",
+    "IN_EQ": "INDA，或印度 Nifty 股指期货",
+    "US_BOND": {"30y": "TLT，或美国长期国债期货", "10y": "IEF，或10年美国国债期货"},
+    "GL_COMM": "DBC，或能源、金属、农产品期货",
+}
 
-    prices：各合约最新价，键为 TL/T/IF/AU。
+
+def position_sizing(res: BacktestResult, capital: float, prices: dict) -> pd.DataFrame:
+    """按最新目标仓位把账户规模折算成名义金额，并给出国内期货的参考手数。
+
+    prices：各合约最新价，键为 TL/T/IF/AU。海外资产只给名义金额和参考品种。
     """
     bond = "TL" if res.params.bond == "30y" else "T"
     rows = []
-    for a in ASSETS:
+    for a in res.assets:
         w = res.next_weights[a]
         notional = w * capital
         if a == "BOND":
@@ -175,7 +229,10 @@ def position_sizing(res: BacktestResult, capital: float, prices: dict) -> pd.Dat
         elif a == "GOLD":
             per_lot = prices["AU"] * CONTRACTS["AU"]
             ref = f"518880 ETF，或 AU 约 {notional / per_lot:.1f} 手（每手名义约 {per_lot:,.0f} 元）"
-        else:
+        elif a == "CN_COMM":
             ref = f"159980 / 159981 / 159985 各约 {notional / 3:,.0f} 元"
-        rows.append({"资产": LABELS[a], "目标仓位（倍）": round(w, 3), "名义金额（元）": f"{notional:,.0f}", "参考实现": ref})
+        else:
+            ref = FOREIGN_REF[a][res.params.bond] if a == "US_BOND" else FOREIGN_REF[a]
+        rows.append({"资产": res.labels[a], "目标仓位（倍）": round(w, 3), "名义金额（元）": f"{notional:,.0f}",
+                     "参考实现": ref})
     return pd.DataFrame(rows)
