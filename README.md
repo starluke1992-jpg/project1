@@ -1,5 +1,8 @@
 # 趋势跟踪信号：BOLL + KAMA 动量 + 波动率角度
 
+> 本仓库另有 **桥水全天候（四象限风险平价）回测**，分美股 ETF 和 A 股 ETF 两套：
+> `python -m all_weather --market us|cn`，方法、结果和局限见 [docs/all_weather.md](docs/all_weather.md)。
+
 截图里的 开多 / 开空 / 平仓 信号可以用代码实现。这个仓库把截图上的每个指标和信号规则反推了出来，
 用 Python 实现，另有 **通达信** 和 **文华财经** 公式版本（见 [formulas/](formulas/README.md)），
 三个版本的信号逐K线一致。在从截图读出的行情数据上做了验证：
@@ -138,6 +141,8 @@ print(summary(tr, multiplier=300))                           # IF 每点 300 元
 ```bash
 python -m pytest -q
 ```
+
+（`tests/test_all_weather.py` 是全天候回测的测试，用合成数据，不需要联网。）
 
 测试覆盖指标公式、与截图表头数值的核对、与截图信号的吻合度、无未来函数（截断数据后之前的信号不变）、
 交易配对和统计，以及通达信 / 文华公式与 Python 版逐K线一致
