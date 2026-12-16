@@ -4,9 +4,10 @@ import pandas as pd
 import pytest
 
 from risk_parity import v3_data
-from risk_parity.v3 import (A_ASSETS, A_CARRY_GROUPS, B_ASSETS, CN_COMM_FUT, GL_COMM, US_BONDS, V3Params, _a_carry,
-                            _a_trend, _buffer, _Ctx, _precompute, class_attribution, diversification, engine_a,
-                            engine_b, engine_c, engine_d, engine_attribution, engine_stats, ewma_corr, run_v3)
+from risk_parity.v3 import (A_ASSETS, A_CARRY_GROUPS, B_ASSETS, CN_BOND_DURATION, CN_COMM_FUT, GL_COMM, US_BONDS,
+                            V3Params, _a_carry, _a_trend, _buffer, _c_core, _Ctx, _precompute, c_budgets,
+                            class_attribution, diversification, engine_a, engine_b, engine_c, engine_d,
+                            engine_attribution, engine_stats, ewma_corr, recent_vol, run_v3)
 from risk_parity.v3_data import CLASSES_V3, EQ_CARRY, FX_CCY, SINA_FUT, shift_bdays
 
 VOL = {"股票": 0.18, "债券": 0.05, "外汇": 0.08, "商品": 0.25, "黄金": 0.15, "波动率": 0.7}
@@ -354,6 +355,8 @@ def test_load_v3_weekly_carry_and_exec_delay(monkeypatch, tmp_path):
     daily = v3_data.load_v3_daily(tmp_path)[0]
     pd.testing.assert_frame_equal(sd["pnl"], v3_data.to_weekly(daily.shift(-1)).reindex(wd.index))
     assert "pnl" not in s1
+    # 日度超额收益（引擎 C 的近期波动用）：和算周度收益的是同一份数据
+    pd.testing.assert_frame_equal(s1["daily"], daily.loc[:w1.index[-1]])
 
 
 def test_v3_pnl_override(data, result):
@@ -394,6 +397,110 @@ def test_engine_c_looks_through_basket(data):
     ratio = w[fut] / bw[fut]
     assert np.allclose(ratio, ratio.iloc[0])       # 各期货的仓位按篮子权重分配
     assert ratio.iloc[0] > 0                       # 风险平价只做多
+
+
+def test_c_budgets():
+    b = c_budgets("5y10y")
+    assert b.sum() == pytest.approx(1.0)
+    assert b["CN_10Y"] == b["CN_5Y"] == pytest.approx(0.0625)       # 中国国债一半（各 1/4 债券预算）
+    assert b["US_30Y"] == pytest.approx(0.125)                      # 美国国债另一半
+    assert all(b[a] == pytest.approx(0.0625) for a in ("CN_EQ", "US_EQ", "JP_EQ", "IN_EQ"))
+    assert b["CN_COMM"] == b["GL_COMM"] == pytest.approx(0.125) and b["GOLD"] == pytest.approx(0.25)
+    b0 = c_budgets("30y")
+    assert b0["CN_30Y"] == pytest.approx(0.125) and "CN_10Y" not in b0 and b0.sum() == pytest.approx(1.0)
+
+
+def test_engine_c_core_equal_risk(data):
+    from risk_parity.engine import ewma_cov
+    weekly, sig = data
+    p = V3Params()
+    ctx, R = make_ctx(weekly, sig, p)
+    w = _c_core(ctx, p, R)
+    b = c_budgets(p.c_bonds)
+    assert list(w.index) == list(b.index)
+    S = ewma_cov(R.loc[:ctx.t, list(b.index)].dropna().iloc[-144:].values, p.halflife) * 52
+    v = w.values @ S @ w.values
+    assert v == pytest.approx(1.0)
+    rc = w.values * (S @ w.values) / v                               # 各资产的风险占比 = 风险预算
+    assert np.allclose(rc, b.values, atol=1e-8)
+    out = engine_c(ctx, p, R)
+    assert {"CN_10Y", "CN_5Y"} <= set(out.index) and "CN_30Y" not in out.index
+    assert (out[["CN_10Y", "CN_5Y", "US_30Y", "GOLD"]] > 0).all()
+
+
+def test_engine_c_old_setting_is_v2_risk_parity(data):
+    # c_bonds="30y" + c_vol_days=0：和 V2 的风险平价部分（趋势权重 0）完全一样
+    from risk_parity.engine import Params, target_positions
+    weekly, sig = data
+    p = V3Params(c_bonds="30y", c_vol_days=0)
+    ctx, R = make_ctx(weekly, sig, p)
+    to_v2 = {"CN_EQ": "CN_EQ", "US_EQ": "US_EQ", "JP_EQ": "JP_EQ", "IN_EQ": "IN_EQ", "CN_30Y": "BOND",
+             "US_30Y": "US_BOND", "CN_COMM": "CN_COMM", "GL_COMM": "GL_COMM", "GOLD": "GOLD"}
+    hist = R.loc[:ctx.t, list(to_v2)].dropna().iloc[-144:].rename(columns=to_v2)
+    pc = Params(strategy="v2", trend_weight=0.0, target_vol=1.0, max_leverage=1e9, halflife=p.halflife)
+    w, _ = target_positions(hist[list(pc.assets)], pc)
+    w = pd.Series(w, index=pc.assets).rename(index={v: k for k, v in to_v2.items()})
+    bw = ctx.pre["basket_w"].loc[ctx.t].dropna()
+    ref = ctx.unit(pd.concat([w.drop("CN_COMM"), bw * w["CN_COMM"]]).groupby(level=0).sum())
+    pd.testing.assert_series_equal(engine_c(ctx, p, R), ref, rtol=1e-8)
+
+
+def _daily_for(weekly, scale, seed=5):
+    rng = np.random.default_rng(seed)
+    idx = pd.bdate_range(weekly.index[0] - pd.Timedelta(days=4), weekly.index[-1])
+    return pd.DataFrame(rng.normal(0, scale, (len(idx), weekly.shape[1])), index=idx, columns=weekly.columns)
+
+
+def test_engine_c_recent_vol_scales_down_only(data):
+    weekly, sig = data
+    t = weekly.index[-10]
+    base_p = V3Params(c_vol_days=0)
+    ctx0, R = make_ctx(weekly, sig, base_p, t)
+    base = engine_c(ctx0, base_p, R)
+    p = V3Params()
+    # 没有日度数据：只按事前波动
+    ctx, _ = make_ctx(weekly, sig, p, t)
+    pd.testing.assert_series_equal(engine_c(ctx, p, R), base)
+    # 近期很平静：实际波动低于事前波动，不放大
+    calm = dict(sig, daily=_daily_for(weekly, 1e-5))
+    ctx, _ = make_ctx(weekly, calm, p, t)
+    pd.testing.assert_series_equal(engine_c(ctx, p, R), base)
+    # 近期波动很大：缩小到最近 20 天的实际波动 = 1，事前波动低于 1
+    storm = dict(sig, daily=_daily_for(weekly, 0.05))
+    ctx, _ = make_ctx(weekly, storm, p, t)
+    out = engine_c(ctx, p, R)
+    rv = recent_vol(storm["daily"], t, base, 20)
+    assert rv > 1
+    pd.testing.assert_series_equal(out, base / rv)
+    assert recent_vol(storm["daily"], t, out, 20) == pytest.approx(1.0)
+    assert ctx.vol(out) < 1
+    # 只用 t 之前（含）的日度数据
+    later = storm["daily"].copy()
+    later.loc[later.index > t] *= 10
+    ctx, _ = make_ctx(weekly, dict(sig, daily=later), p, t)
+    pd.testing.assert_series_equal(engine_c(ctx, p, R), out)
+
+
+def test_recent_vol_needs_enough_days():
+    d = pd.DataFrame({"a": [0.01, -0.01, 0.02]}, index=pd.bdate_range("2020-01-01", periods=3))
+    w = pd.Series({"a": 2.0})
+    assert np.isnan(recent_vol(d, d.index[-1], w, 5))
+    assert recent_vol(d, d.index[-1], w, 3) == pytest.approx(2 * np.std([0.01, -0.01, 0.02], ddof=1) * np.sqrt(252))
+
+
+def test_engine_c_duration_cap(data):
+    weekly, sig = data
+    p0 = V3Params(c_vol_days=0)
+    ctx, R = make_ctx(weekly, sig, p0)
+    base = engine_c(ctx, p0, R)
+    cn = ["CN_10Y", "CN_5Y"]
+    dur = 0.10 * sum(CN_BOND_DURATION[a] * base[a] for a in cn)
+    assert dur > 2
+    p = V3Params(c_vol_days=0, c_duration_cap=2.0)
+    out = engine_c(ctx, p, R)
+    assert 0.10 * sum(CN_BOND_DURATION[a] * out[a] for a in cn) == pytest.approx(2.0)
+    pd.testing.assert_series_equal(out.drop(cn), base.drop(cn))     # 只缩中国国债，其他不动
+    pd.testing.assert_series_equal(engine_c(ctx, V3Params(c_vol_days=0, c_duration_cap=dur + 1), R), base)
 
 
 def test_engine_d_hedge_turns_on_with_equity_risk(data):
@@ -567,6 +674,21 @@ def test_cli_a_options():
     for bad in ("1", "1,0,3", "x", "1,2,3,4"):
         with pytest.raises(argparse.ArgumentTypeError):
             _caps(bad)
+
+
+def test_cli_c_options_rejected_before_loading_data():
+    from risk_parity.__main__ import main
+    for argv in (["--c-vol-days", "1"], ["--c-vol-days", "-3"], ["--c-duration-cap", "0"], ["--c-bonds", "10y"]):
+        with pytest.raises(SystemExit):
+            main(["--strategy", "v3", *argv])
+
+
+def test_v3_params_c_validation():
+    for bad in (dict(c_bonds="10y"), dict(c_vol_days=1), dict(c_vol_days=-5), dict(c_vol_days=2.5),
+                dict(c_duration_cap=0), dict(c_duration_cap=-1.0)):
+        with pytest.raises(ValueError):
+            V3Params(**bad)
+    V3Params(c_bonds="30y", c_vol_days=0, c_duration_cap=10)
 
 
 def test_plot_v3_smoke(result, tmp_path):

@@ -434,6 +434,7 @@ def load_v3_weekly(cache_dir=DEFAULT_CACHE, refresh: bool = False, cash_rate: fl
     - yields：美国国债收益率（%，周末值）
     - vix：VIX 指数（周末值）
     - dxy_ret：美元指数的周收益
+    - daily：日度超额收益（和周度超额收益同一口径，海外资产已经晚一个交易日对齐）；引擎 C 算近期实际波动用
     - pnl：只在 exec_delay > 0 时有。信号在周五收盘算出，晚 exec_delay 个交易日才成交时，每周实际赚到的收益
       （日收益整体往前挪 exec_delay 天再按周复利）；run_v3 用它算盈亏，信号仍用周度超额收益
     """
@@ -451,6 +452,7 @@ def load_v3_weekly(cache_dir=DEFAULT_CACHE, refresh: bool = False, cash_rate: fl
         "yields": lastw(aux_l[["USD_CASH", "UST_5Y_YLD", "UST_10Y_YLD", "UST_30Y_YLD"]].ffill()),
         "vix": lastw(aux_l["VIX"].ffill()),
         "dxy_ret": lastw(aux_l["DXY"].ffill()).pct_change(),
+        "daily": daily.loc[:weekly.index[-1]] if len(weekly) else daily,
     }
     if len(carry_a.columns):
         ca = carry_a.copy()

@@ -27,8 +27,12 @@
   旧做法是 b_signal="proxy" + b_strength="off"：用价格代替宏观数据（工业品和中证500 代表增长，
   能化和农产品代表通胀，10 年国债期货代表货币条件），并且每周都缩放到满风险。
 引擎 C · 跨区风险平价
-  V2 的风险平价部分：A股、美股、日股、印度股、中美长债、国内商品篮子、全球商品、黄金，
-  四类资产风险预算各 25%，等风险贡献。国内商品篮子穿透到各个期货合约，和其他引擎的仓位合并。
+  A股、美股、日股、印度股、中美国债、国内商品篮子、全球商品、黄金，四类资产风险预算各 25%，等风险贡献。
+  国债里中国、美国各一半：中国用 10 年期和 5 年期国债期货（各一半），美国用 20 年以上国债。
+  国内商品篮子穿透到各个期货合约，和其他引擎的仓位合并。
+  缩放：事前波动（中期，18 周半衰期）和最近 20 个交易日的实际波动取大者，缩放到 1，
+  所以近期波动突然放大时，引擎 C 的风险会马上降下来。可以再给中国国债加一个久期上限。
+  旧做法是 c_bonds="30y" + c_vol_days=0：中国国债只用 30 年期，只按事前波动缩放（即 V2 的风险平价部分）。
 引擎 D · 宏观传导与尾部保护
   1）用“驱动市场”的走势交易“被驱动的市场”：美元、美债收益率、原油、基本金属、VIX 的 13 / 26 周走势
      按固定的经济关系（比如美元走强 → 做空商品，收益率上行、VIX 上升 → 做空股票）决定仓位方向；
@@ -49,7 +53,7 @@ import numpy as np
 import pandas as pd
 
 from . import cn_macro
-from .engine import WEEKS, Params, target_positions
+from .engine import WEEKS, erc_weights, ewma_cov
 from .v3_data import CLASSES_V3, LABELS_V3, SECTORS_CN, SINA_FUT
 
 ENGINES = ("A", "B", "C", "D")
@@ -72,8 +76,16 @@ A_ASSETS = GLOBAL_EQ + US_BONDS + FX + GL_COMM + ("GL_GOLD",)
 A_GROUPS = {"股票": GLOBAL_EQ, "债券": US_BONDS, "外汇": FX, "商品": GL_COMM + ("GL_GOLD",)}   # 黄金归入商品板块
 A_CARRY_GROUPS = {"股票": GLOBAL_EQ, "债券": US_BONDS, "外汇": FX, "商品": CN_COMM_FUT}   # Carry 的四个板块
 B_ASSETS = ("CN_EQ", "CN_EQ500") + CN_BONDS + CN_COMM_FUT + ("GOLD", "CNY")
-C_MAP = {"CN_EQ": "CN_EQ", "US_EQ": "US_EQ", "JP_EQ": "JP_EQ", "IN_EQ": "IN_EQ", "CN_30Y": "BOND",
-         "US_30Y": "US_BOND", "CN_COMM": "CN_COMM", "GL_COMM": "GL_COMM", "GOLD": "GOLD"}   # V3 名称 → V2 名称
+# 引擎 C 的资产：类别 → 组 → 资产。类别之间等分风险预算，类别内各组等分，组内各资产等分
+C_GROUPS = {
+    "股票": {"CN_EQ": ("CN_EQ",), "US_EQ": ("US_EQ",), "JP_EQ": ("JP_EQ",), "IN_EQ": ("IN_EQ",)},
+    "债券": {"中国": None, "美国": ("US_30Y",)},          # 中国国债按 c_bonds 选
+    "商品": {"国内": ("CN_COMM",), "全球": ("GL_COMM",)},
+    "黄金": {"GOLD": ("GOLD",)},
+}
+C_CN_BONDS = {"5y10y": ("CN_10Y", "CN_5Y"), "30y": ("CN_30Y",)}
+# 久期上限用的修正久期（年）：国债期货最便宜可交割券的大致水平
+CN_BOND_DURATION = {"CN_2Y": 1.9, "CN_5Y": 4.5, "CN_10Y": 8.0, "CN_30Y": 18.0}
 HEDGE_SAFE = ("US_10Y", "GL_GOLD", "JPY")
 
 # 引擎 D 的“宏观传导”：被驱动的一组资产 ← [(驱动因子, 方向)]
@@ -116,6 +128,11 @@ class V3Params:
                                       # "cn" 只用国内商品期货的展期收益横向排序（旧做法）
     a_caps: tuple = (1.5, 0.5)        # 引擎 A 的名义仓位上限：(美国国债每个, 其他每个) 或再加一个合计上限，
                                       # 按单独运行、目标波动 engine_vol 时的仓位计；None 不设上限（旧做法）
+    c_bonds: str = "5y10y"            # 引擎 C 的中国国债："5y10y" 10 年期和 5 年期各一半；"30y" 只用 30 年期（旧做法）
+    c_vol_days: int = 20              # 引擎 C 的缩放：事前波动和最近 c_vol_days 个交易日的实际波动取大者；
+                                      # 0 只看事前波动（旧做法）。需要 sig["daily"]（日度超额收益），没有时只看事前波动
+    c_duration_cap: float = None      # 引擎 C 中国国债的久期上限（年，按单独运行、目标波动 engine_vol 时的仓位计）；
+                                      # 超过时只把中国国债等比例缩小，腾出的风险不分给别的资产。None 不设
     xs_lookback: int = 52
     xs_skip: int = 4
     macro_lookbacks: tuple = (13, 26)
@@ -167,6 +184,12 @@ class V3Params:
         if self.a_caps is not None and (len(self.a_caps) not in (2, 3)
                                         or not all(0 < float(x) < np.inf for x in self.a_caps)):
             raise ValueError("a_caps 是两个或三个正数（美国国债每个、其他每个[、合计]），或 None")
+        if self.c_bonds not in C_CN_BONDS:
+            raise ValueError(f"c_bonds 只能是 {' 或 '.join(C_CN_BONDS)}，收到 {self.c_bonds}")
+        if int(self.c_vol_days) != self.c_vol_days or self.c_vol_days < 0 or self.c_vol_days == 1:
+            raise ValueError("c_vol_days 是 0（不用）或不小于 2 的整数天数")
+        if self.c_duration_cap is not None and not 0 < float(self.c_duration_cap) < np.inf:
+            raise ValueError("c_duration_cap 是正数（年）或 None")
         if self.engine_weights:
             bad = set(self.engine_weights) - set(self.engines)
             if bad:
@@ -284,6 +307,7 @@ def _precompute(R: pd.DataFrame, sig: dict, p: V3Params) -> dict:
     sd_w = R.ewm(halflife=p.halflife, min_periods=26, ignore_na=True).std()      # 周度波动
     count = R.notna().cumsum()
     pre = {"cum": cum, "sd_w": sd_w, "count": count}
+    pre["daily"] = sig.get("daily")          # 日度超额收益（引擎 C 的近期波动用）；没有时为 None
 
     # 截面动量：过去 xs_lookback 周、去掉最近 xs_skip 周的累计收益，除以年化波动
     mom = np.expm1(lr.rolling(p.xs_lookback - p.xs_skip, min_periods=p.xs_lookback - p.xs_skip).sum()
@@ -521,20 +545,58 @@ def _b_relative(ctx: _Ctx, w: pd.Series, seen: list, window: int) -> pd.Series:
     return w / m if m > 0 else w
 
 
-def engine_c(ctx: _Ctx, p: V3Params, R: pd.DataFrame) -> pd.Series:
-    """V2 的风险平价部分（趋势权重 0），国内商品篮子再穿透到各个期货合约。"""
-    cols = list(C_MAP)
+def c_budgets(c_bonds: str = "5y10y") -> pd.Series:
+    """引擎 C 的风险预算（合计 1）：四类资产各 25%，类别内各组等分，组内各资产等分。"""
+    b = {}
+    for groups in C_GROUPS.values():
+        for members in groups.values():
+            members = C_CN_BONDS[c_bonds] if members is None else members
+            for a in members:
+                b[a] = 1.0 / len(C_GROUPS) / len(groups) / len(members)
+    return pd.Series(b)
+
+
+def _c_core(ctx: _Ctx, p: V3Params, R: pd.DataFrame) -> pd.Series:
+    """引擎 C 穿透之前的等风险贡献仓位（按过去 144 周的指数加权协方差，事前波动 = 1）；数据不够时返回空。"""
+    b = c_budgets(p.c_bonds)
+    cols = list(b.index)
     hist = R.loc[:ctx.t, cols].dropna()
     if len(hist) < p.min_history or not all(c in ctx.avail or c == "CN_COMM" for c in cols):
         return pd.Series(dtype=float)
-    hist = hist.iloc[-144:].rename(columns=C_MAP)
-    pc = Params(strategy="v2", trend_weight=0.0, target_vol=1.0, max_leverage=1e9, halflife=p.halflife)
-    w, _ = target_positions(hist[list(pc.assets)], pc)
-    w = pd.Series(w, index=pc.assets).rename(index={v: k for k, v in C_MAP.items()})
+    S = ewma_cov(hist.iloc[-144:].values, p.halflife) * WEEKS
+    w = erc_weights(S, b.values)
+    return pd.Series(w / np.sqrt(w @ S @ w), index=cols)
+
+
+def recent_vol(daily: pd.DataFrame, t, w: pd.Series, days: int) -> float:
+    """仓位 w 在 t（含）之前最近 days 个交易日的年化实际波动；数据不够时返回 nan。休市的资产当天收益记为 0。"""
+    d = daily.loc[:t].reindex(columns=w.index)
+    d = d[d.notna().any(axis=1)].iloc[-days:]
+    if len(d) < days:
+        return np.nan
+    return float((d.fillna(0).values @ w.values).std(ddof=1) * np.sqrt(252))
+
+
+def engine_c(ctx: _Ctx, p: V3Params, R: pd.DataFrame) -> pd.Series:
+    """跨区风险平价：等风险贡献，国内商品篮子再穿透到各个期货合约，按事前波动和近期实际波动取大者缩放到 1，
+    最后（如果设了）把中国国债的久期压到上限以内。"""
+    w = _c_core(ctx, p, R)
+    if w.empty:
+        return w
     bw = ctx.pre["basket_w"].loc[ctx.t].dropna()
-    look = bw * w["CN_COMM"]
-    w = pd.concat([w.drop("CN_COMM"), look])
-    return ctx.unit(w.groupby(level=0).sum())
+    w = pd.concat([w.drop("CN_COMM"), bw * w["CN_COMM"]]).groupby(level=0).sum()
+    w = ctx.unit(w)
+    daily = ctx.pre.get("daily")
+    if p.c_vol_days and daily is not None:
+        rv = recent_vol(daily, ctx.t, w, p.c_vol_days)
+        if np.isfinite(rv) and rv > 1:
+            w = w / rv
+    if p.c_duration_cap is not None:
+        cn = [a for a in w.index if a in CN_BOND_DURATION]
+        dur = p.engine_vol * sum(CN_BOND_DURATION[a] * w[a] for a in cn)
+        if dur > p.c_duration_cap:
+            w[cn] *= p.c_duration_cap / dur
+    return w
 
 
 def engine_d(ctx: _Ctx, p: V3Params, others: dict) -> tuple:

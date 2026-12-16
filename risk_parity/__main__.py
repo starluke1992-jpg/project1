@@ -19,6 +19,8 @@
                                                             # V3 引擎 A 改回旧做法（只看方向、只用国内商品期货的展期收益、
                                                             # 不设仓位上限，外汇只算即期、外国股指只算价格）
   python -m risk_parity --strategy v3 --exec-delay 1        # V3 晚一个交易日成交（检验对成交时点的依赖）
+  python -m risk_parity --strategy v3 --c-bonds 30y --c-vol-days 0   # V3 引擎 C 改回旧做法（中国国债只用 30 年期、只按事前波动缩放）
+  python -m risk_parity --strategy v3 --c-duration-cap 10   # V3 引擎 C 的中国国债久期不超过 10 年
 """
 import argparse
 import itertools
@@ -93,6 +95,7 @@ def _main_v3(args):
                  engines=args.engines, engine_weights=args.engine_weights, buffer=args.buffer, scale=args.scale,
                  scale_window=args.scale_window, b_signal=args.b_signal, b_lags=args.b_lags,
                  b_strength=args.b_strength, a_trend=args.a_trend, a_carry=args.a_carry, a_caps=args.a_caps,
+                 c_bonds=args.c_bonds, c_vol_days=args.c_vol_days, c_duration_cap=args.c_duration_cap,
                  **({"trend_lookbacks": args.trend_lookbacks} if args.trend_lookbacks else {}))
     res = run_v3(weekly, sig, p, start=args.start, end=args.end)
     f2 = lambda v: f"{v:.2f}"
@@ -110,6 +113,11 @@ def _main_v3(args):
                  else "；Carry 只用国内商品期货的展期收益排序")
               + (f"；名义仓位上限 美国国债每个 {p.a_caps[0]:.0%}、其他每个 {p.a_caps[1]:.0%}"
                  + (f"、合计 {p.a_caps[2]:.0%}" if len(p.a_caps) == 3 else "") if p.a_caps else "；不设名义仓位上限"))
+    if "C" in p.engines:
+        print("引擎 C：中国国债" + ("用 10 年期和 5 年期各一半" if p.c_bonds == "5y10y" else "只用 30 年期")
+              + (f"；按事前波动和最近 {p.c_vol_days} 个交易日实际波动的较大者缩放" if p.c_vol_days
+                 else "；只按事前波动缩放")
+              + (f"；中国国债久期上限 {p.c_duration_cap:g} 年" if p.c_duration_cap else ""))
     print("收益口径：" + ("外汇只算即期汇率，外国股指只算价格收益（旧口径）" if args.spot_returns
                       else "外汇含两国利差，外国股指含股息率减当地利率")
           + (f"；信号出来后晚 {args.exec_delay} 个交易日成交" if args.exec_delay else "；用算信号的收盘价成交"))
@@ -182,14 +190,20 @@ def _main_v3(args):
             alt = (dict(b_signal="proxy", b_strength="off") if p.b_signal == "data"
                    else dict(b_signal="data", b_strength="relative"))
             specs.append((p.engines, p.engine_weights, p.buffer, p.scale, alt))
+        # 引擎 C 的对照：换成旧做法（中国国债只用 30 年期、只按事前波动缩放）
+        if "C" in p.engines:
+            old_c = dict(c_bonds="30y", c_vol_days=0, c_duration_cap=None)
+            if any(getattr(p, k) != v for k, v in old_c.items()):
+                specs.append((p.engines, p.engine_weights, p.buffer, p.scale, old_c))
         b_text = lambda q: "—" if "B" not in q.engines else ("数据" if q.b_signal == "data" else "代理")
+        c_text = lambda q: "—" if "C" not in q.engines else ("旧" if q.c_bonds == "30y" and not q.c_vol_days else "新")
         a_text = lambda q: "—" if "A" not in q.engines else ("旧" if q.a_trend == "sign" and q.a_carry == "cn" else "新")
         for eng, wts, buf, scale, extra in specs:
             q = replace(p, engines=eng, engine_weights=wts, buffer=buf, scale=scale, **extra)
             r = run_v3(weekly, sig, q, start=res.nav.index[0], end=args.end)
             s = perf_stats(r)
             rows.append({"引擎": "".join(eng), "权重": _weights_text(eng, wts), "A 信号": a_text(q),
-                         "B 宏观分": b_text(q), "缓冲": buf,
+                         "B 宏观分": b_text(q), "C": c_text(q), "缓冲": buf,
                          "缩放": {"dynamic": "动态", "fixed": "固定"}[scale],
                          "年化收益%": s["年化收益"] * 100,
                          "年化波动%": s["年化波动"] * 100, "夏普": s["夏普比率"], "最大回撤%": s["最大回撤"] * 100,
@@ -276,6 +290,13 @@ def main(argv=None):
     ap.add_argument("--a-caps", type=_caps, default=(1.5, 0.5),
                     help="V3 引擎 A 的名义仓位上限（按单独运行、10%% 波动时计）：美国国债每个,其他每个[,合计]，"
                          "默认 1.5,0.5（不设合计上限）；off 不设上限（旧做法）")
+    ap.add_argument("--c-bonds", choices=["5y10y", "30y"], default="5y10y",
+                    help="V3 引擎 C 的中国国债：5y10y（默认）10 年期和 5 年期国债期货各一半；30y 只用 30 年期（旧做法）")
+    ap.add_argument("--c-vol-days", type=int, default=20,
+                    help="V3 引擎 C 按事前波动和最近几个交易日实际波动的较大者缩放，默认 20；0 只按事前波动（旧做法）")
+    ap.add_argument("--c-duration-cap", type=float,
+                    help="V3 引擎 C 中国国债的久期上限（年，按单独运行、10%% 波动时的仓位计；10 年期按 8 年、5 年期按 4.5 年、"
+                         "30 年期按 18 年算），默认不设")
     ap.add_argument("--spot-returns", action="store_true",
                     help="V3：外汇只算即期汇率、外国股指只算价格收益（旧口径）；默认外汇含利差、股指含股息率减当地利率")
     ap.add_argument("--exec-delay", type=int, default=0,
@@ -314,6 +335,10 @@ def main(argv=None):
         ap.error("--engine-weights 里的引擎要在 --engines 里")
     if args.exec_delay < 0:
         ap.error("--exec-delay 不能为负")
+    if args.c_vol_days < 0 or args.c_vol_days == 1:
+        ap.error("--c-vol-days 是 0（不用）或不小于 2 的整数")
+    if args.c_duration_cap is not None and args.c_duration_cap <= 0:
+        ap.error("--c-duration-cap 要大于 0")
     if args.strategy == "v3":
         return _main_v3(args)
 
