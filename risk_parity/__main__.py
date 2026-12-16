@@ -19,7 +19,8 @@
                                                             # V3 引擎 A 改回旧做法（只看方向、只用国内商品期货的展期收益、
                                                             # 不设仓位上限，外汇只算即期、外国股指只算价格）
   python -m risk_parity --strategy v3 --exec-delay 1        # V3 晚一个交易日成交（检验对成交时点的依赖）
-  python -m risk_parity --strategy v3 --c-bonds 30y --c-vol-days 0   # V3 引擎 C 改回旧做法（中国国债只用 30 年期、只按事前波动缩放）
+  python -m risk_parity --strategy v3 --c-bonds 30y         # V3 引擎 C 改回旧做法（中国国债只用 30 年期）
+  python -m risk_parity --strategy v3 --c-vol-days 20       # V3 引擎 C 按事前波动和最近 20 个交易日实际波动的较大者缩放
   python -m risk_parity --strategy v3 --c-duration-cap 10   # V3 引擎 C 的中国国债久期不超过 10 年
 """
 import argparse
@@ -192,7 +193,7 @@ def _main_v3(args):
             specs.append((p.engines, p.engine_weights, p.buffer, p.scale, alt))
         # 引擎 C 的对照：换成旧做法（中国国债只用 30 年期、只按事前波动缩放）
         if "C" in p.engines:
-            old_c = dict(c_bonds="30y", c_vol_days=0, c_duration_cap=None)
+            old_c = dict(c_bonds="30y", c_vol_days=0, c_duration_cap=None)   # 旧做法：30 年期
             if any(getattr(p, k) != v for k, v in old_c.items()):
                 specs.append((p.engines, p.engine_weights, p.buffer, p.scale, old_c))
         b_text = lambda q: "—" if "B" not in q.engines else ("数据" if q.b_signal == "data" else "代理")
@@ -292,8 +293,8 @@ def main(argv=None):
                          "默认 1.5,0.5（不设合计上限）；off 不设上限（旧做法）")
     ap.add_argument("--c-bonds", choices=["5y10y", "30y"], default="5y10y",
                     help="V3 引擎 C 的中国国债：5y10y（默认）10 年期和 5 年期国债期货各一半；30y 只用 30 年期（旧做法）")
-    ap.add_argument("--c-vol-days", type=int, default=20,
-                    help="V3 引擎 C 按事前波动和最近几个交易日实际波动的较大者缩放，默认 20；0 只按事前波动（旧做法）")
+    ap.add_argument("--c-vol-days", type=int, default=0,
+                    help="V3 引擎 C 按事前波动和最近几个交易日实际波动的较大者缩放，如 20；默认 0，只按事前波动")
     ap.add_argument("--c-duration-cap", type=float,
                     help="V3 引擎 C 中国国债的久期上限（年，按单独运行、10%% 波动时的仓位计；10 年期按 8 年、5 年期按 4.5 年、"
                          "30 年期按 18 年算），默认不设")

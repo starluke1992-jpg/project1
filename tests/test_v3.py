@@ -454,10 +454,10 @@ def _daily_for(weekly, scale, seed=5):
 def test_engine_c_recent_vol_scales_down_only(data):
     weekly, sig = data
     t = weekly.index[-10]
-    base_p = V3Params(c_vol_days=0)
+    base_p = V3Params()                       # 默认只看事前波动
     ctx0, R = make_ctx(weekly, sig, base_p, t)
     base = engine_c(ctx0, base_p, R)
-    p = V3Params()
+    p = V3Params(c_vol_days=20)
     # 没有日度数据：只按事前波动
     ctx, _ = make_ctx(weekly, sig, p, t)
     pd.testing.assert_series_equal(engine_c(ctx, p, R), base)
