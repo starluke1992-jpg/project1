@@ -360,6 +360,150 @@ def test_load_v3_weekly_carry_and_exec_delay(monkeypatch, tmp_path):
     pd.testing.assert_frame_equal(s1["daily"], daily.loc[:w1.index[-1]])
 
 
+def test_parse_sina_old():
+    raw = (b'[["2010-03-01","1","2","0.5","100.5","1200"],["2010-03-02","1","2","0.5",null,"0"],'
+           b'["0000-00-00","1","2","0.5","9","9"],["2010-03-03","1","2","0.5","0","15"],'
+           b'["2010-03-03","1","2","0.5","101","16"]]')
+    df = v3_data._parse_sina_old(raw)
+    assert list(df.columns) == ["close", "volume"]
+    assert list(df.index) == list(pd.to_datetime(["2010-03-01", "2010-03-02", "2010-03-03"]))
+    assert df["close"].iloc[0] == 100.5 and df["volume"].iloc[0] == 1200
+    assert np.isnan(df["close"].iloc[1])            # 收盘价缺失
+    assert df["close"].iloc[2] == 101.0             # 同一天两行取后一行
+    for empty in (b"null", b"", b"[]", b"<html>"):
+        assert v3_data._parse_sina_old(empty).empty
+    rows = b'var x=([{"d":"2010-03-01","o":"1","h":"1","l":"1","c":"100","v":"321","p":"55","s":"0"}]);'
+    assert v3_data._parse_sina_frame(rows, "volume")["volume"].iloc[0] == 321
+    assert v3_data._parse_sina_frame(rows)["oi"].iloc[0] == 55
+
+
+def test_build_continuous_old_matches_on_volume(monkeypatch, tmp_path):
+    """老合约没有持仓量：按收盘价和成交量识别主力。RB1009 收盘价和 RB1010 一样，但成交量对不上，不会被当成主力。
+    RB1010 在周六有一条零星记录，主力连续那天没有行情，应该被忽略。"""
+    d = pd.bdate_range("2010-03-01", periods=10)
+    old = pd.DataFrame({"close": 100.0 + np.arange(10), "volume": 1000.0}, index=d)
+    junk = pd.DataFrame({"close": [500.0], "volume": [4.0]}, index=pd.to_datetime(["2010-03-06"]))
+    new = pd.DataFrame({"close": 95.0 + np.arange(10), "volume": 2000.0 + np.arange(10)}, index=d)
+    twin = pd.DataFrame({"close": 95.0 + np.arange(10), "volume": 7.0}, index=d)
+    main = pd.concat([old.iloc[:5], new.iloc[5:]])
+    frames = {"RB0": main, "RB1005": old, "RB1009": twin, "RB1010": pd.concat([new, junk]).sort_index()}
+    empty = pd.DataFrame(columns=["close", "volume"], index=pd.DatetimeIndex([]))
+    monkeypatch.setattr(v3_data, "_sina_old", lambda sym, cache, main=False: frames.get(sym, empty))
+    out = v3_data.build_continuous_old("RB", (5, 9, 10), tmp_path)
+    assert list(out["contract"]) == ["RB1005"] * 5 + ["RB1010"] * 5
+    assert out["ret"].iloc[5] == pytest.approx(new["close"].iloc[5] / new["close"].iloc[4] - 1)
+    assert out["ret"].min() > 0                      # 换月那天没有跳空，周六的零星记录也不影响周一的收益
+    assert pd.Timestamp("2010-03-06") not in out.index
+    # 展期收益对下一个有价格的合约（RB1009，差 4 个月）算
+    assert out["carry"].iloc[0] == pytest.approx(np.log(100 / 95) / (4 / 12))
+
+
+def test_splice_before():
+    new = pd.DataFrame({"ret": [np.nan, 0.01, 0.02], "carry": 0.1, "contract": "B"},
+                       index=pd.to_datetime(["2019-01-02", "2019-01-03", "2019-01-04"]))
+    idx = pd.to_datetime(["2008-12-31", "2009-01-05", "2018-12-29", "2018-12-31", "2019-01-03", "2019-01-04"])
+    old = pd.DataFrame({"ret": [0.5, 0.03, 0.04, 0.05, 0.06, 0.07], "carry": 0.2, "contract": "A"}, index=idx)
+    out = v3_data.splice_before(new, old)
+    # 2009 年以前、周末（2018-12-29 是周六）、新数据开始以后的老数据都不要；新数据从第一个有收益的日子起
+    assert list(out.index) == list(pd.to_datetime(["2009-01-05", "2018-12-31", "2019-01-03", "2019-01-04"]))
+    assert list(out["ret"]) == [0.03, 0.05, 0.01, 0.02]
+    assert list(out["contract"]) == ["A", "A", "B", "B"]
+    empty = pd.DataFrame(columns=["ret", "carry", "contract"])
+    assert v3_data.splice_before(new, empty) is new
+    assert list(v3_data.splice_before(empty, old)["ret"]) == [0.03, 0.05, 0.06, 0.07]   # 没有新数据：老数据全用
+
+
+def test_bond_proxy():
+    """国债期货上市后、单合约数据开始前：ETF 超额收益 × 两者波动之比；上市以前仍是缺失。"""
+    d = pd.bdate_range("2013-03-04", "2021-12-31")
+    rng = np.random.default_rng(3)
+    px = pd.Series(100 * np.exp(np.cumsum(rng.normal(0, 0.001, len(d)))), index=d)
+    etf = px.pct_change() - 0.016 / v3_data.TRADING_DAYS
+    daily = pd.DataFrame({"CN_10Y": (2 * etf).where(d >= "2019-01-02"), "US_EQ": 0.0}, index=d)
+    out, k = v3_data.bond_proxy(daily, px, 0.016, listed={"CN_10Y": pd.Timestamp("2015-03-20")})
+    assert k["CN_10Y"] == pytest.approx(2.0, rel=1e-3)     # 按周复利以后的波动之比，接近 2
+    assert out["CN_10Y"].first_valid_index() == pd.Timestamp("2015-03-20")
+    pd.testing.assert_series_equal(out["CN_10Y"].loc["2015-03-20":"2018-12-31"],
+                                   k["CN_10Y"] * etf.loc["2015-03-20":"2018-12-31"], check_names=False)
+    pd.testing.assert_series_equal(out["CN_10Y"].loc["2019-01-02":], daily["CN_10Y"].loc["2019-01-02":])
+    pd.testing.assert_series_equal(out["US_EQ"], daily["US_EQ"])
+    # 重合不到 52 周时不补
+    short = daily.assign(CN_10Y=daily["CN_10Y"].where(d >= "2021-03-01"))
+    out2, k2 = v3_data.bond_proxy(short, px, 0.016, listed={"CN_10Y": pd.Timestamp("2015-03-20")})
+    assert k2 == {} and out2["CN_10Y"].first_valid_index() == pd.Timestamp("2021-03-01")
+
+
+def test_load_v3_weekly_history_2010(monkeypatch, tmp_path):
+    """history="2010"：商品期货接上老合约，国债期货从上市日起用国债 ETF 补；2019 年以后的数据不变。"""
+    d = pd.bdate_range("2008-06-02", "2021-06-30")
+    rng = np.random.default_rng(9)
+    walk = lambda: pd.Series(100 * np.exp(np.cumsum(rng.normal(0, 0.005, len(d)))), index=d)
+    level = {"USD_CASH": 2.0, "UST_5Y_YLD": 2.5, "UST_10Y_YLD": 3.0, "UST_30Y_YLD": 3.5, "VIX": 20.0}
+    prices = {}
+    monkeypatch.setattr(v3_data, "_yahoo",
+                        lambda name, t, cache, refresh: (pd.Series(level[name], index=d) if name in level
+                                                         else prices.setdefault(name, walk())).rename(name))
+    monkeypatch.setattr(v3_data, "_yahoo_frame",
+                        lambda name, t, cache, refresh: pd.DataFrame({"close": 100.0, "adjclose": 100.0}, index=d))
+    monkeypatch.setattr(v3_data, "_bis", lambda cache, refresh: pd.DataFrame({"US": 0.02}, index=d))
+    monkeypatch.setattr(v3_data.cn_macro, "load_raw", lambda path: {"shibor": pd.Series(2.0, index=d)})
+    late = d[d >= "2019-01-02"]
+    fut = pd.DataFrame({"ret": rng.normal(0, 0.01, len(late)), "carry": 0.01, "contract": "X"}, index=late)
+    old = pd.DataFrame({"ret": rng.normal(0, 0.01, len(d)), "carry": 0.02, "contract": "Y"}, index=d)
+    monkeypatch.setattr(v3_data, "build_continuous", lambda *a, **k: fut)
+    monkeypatch.setattr(v3_data, "build_continuous_old", lambda *a, **k: old)
+
+    d19 = v3_data.load_v3_daily(tmp_path)[0]
+    d10, c10 = v3_data.load_v3_daily(tmp_path, history="2010")[:2]
+    assert d19["CN_RB"].first_valid_index() == pd.Timestamp("2019-01-02")
+    assert d10["CN_RB"].first_valid_index() == pd.Timestamp("2009-01-01")
+    pd.testing.assert_series_equal(d10["CN_RB"].loc[:"2018-12-31"].dropna(), old["ret"].loc["2009":"2018"],
+                                   check_names=False, check_freq=False)
+    assert c10["CN_RB"].loc["2010-06-01"] == 0.02 and c10["CN_RB"].loc["2020-06-01"] == 0.01
+    # 国债期货：上市日起才有数据，用国债 ETF 补；30 年期仍是 10 年期 × 2.3
+    for a in ("CN_5Y", "CN_10Y", "CN_2Y"):
+        assert d10[a].first_valid_index() == v3_data.BOND_LISTED[a], a
+    etf = prices["CN_BOND_ETF"].pct_change() - 0.016 / v3_data.TRADING_DAYS
+    ratio = (d10["CN_10Y"] / etf).loc["2016"]
+    assert ratio.std() < 1e-9 * ratio.abs().mean()
+    pd.testing.assert_series_equal(d10["CN_30Y"].loc["2016"], 2.3 * d10["CN_10Y"].loc["2016"], check_names=False)
+    # 2019 年以后、以及不受影响的资产不变
+    pd.testing.assert_frame_equal(d10.loc["2019-01-02":], d19.loc["2019-01-02":])
+    pd.testing.assert_series_equal(d10["US_EQ"].dropna(), d19["US_EQ"].dropna())
+    w10, _ = v3_data.load_v3_weekly(tmp_path, history="2010")
+    assert w10["CN_CU"].first_valid_index() < pd.Timestamp("2009-01-15")
+    with pytest.raises(ValueError):
+        v3_data.load_v3_daily(tmp_path, history="2005")
+
+
+def test_engine_b_macro_missing_neutral(data):
+    """b_macro_missing="neutral"：只要有 G、I，缺的 K、L 按 0 算；缺 G 或 I 时仍不运行。"""
+    from risk_parity.v3 import _b_macro_data
+    weekly, sig = data
+    ctx, _ = make_ctx(weekly, sig, V3Params())
+    m = ctx.pre["cn_macro"] = ctx.pre["cn_macro"].copy()
+    assets = sorted(a for a in B_ASSETS if a in ctx.avail)
+    m.loc[ctx.t] = 0.0
+    m.loc[ctx.t, ["G", "I"]] = [0.6, -0.2]
+    zero = _b_macro_data(ctx, assets)
+    m.loc[ctx.t, ["K", "L"]] = np.nan
+    assert _b_macro_data(ctx, assets) is None
+    pd.testing.assert_series_equal(_b_macro_data(ctx, assets, "neutral"), zero)
+    assert len(engine_b(ctx, V3Params(b_macro_missing="neutral"))) > 0
+    assert len(engine_b(ctx, V3Params())) == 0
+    m.loc[ctx.t, "I"] = np.nan
+    assert _b_macro_data(ctx, assets, "neutral") is None
+
+
+def test_v3_history_options_rejected():
+    from risk_parity.__main__ import main
+    with pytest.raises(ValueError):
+        V3Params(b_macro_missing="zero")
+    for argv in (["--history", "2005"], ["--b-macro-missing", "zero"]):
+        with pytest.raises(SystemExit):
+            main(["--strategy", "v3", *argv])
+
+
 def test_v3_pnl_override(data, result):
     # sig 里有 pnl 时用它算盈亏；仓位（信号）不变
     weekly, sig = data

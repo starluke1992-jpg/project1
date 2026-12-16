@@ -23,6 +23,9 @@
   python -m risk_parity --strategy v3 --c-vol-days 20       # V3 引擎 C 按事前波动和最近 20 个交易日实际波动的较大者缩放
   python -m risk_parity --strategy v3 --c-duration-cap 10   # V3 引擎 C 的中国国债久期不超过 10 年
   python -m risk_parity --strategy v3 --cn-rotation trend   # V3 引擎 B、C 的中国国债按 10 年期趋势在 2/5/10/30 年期之间轮动
+  python -m risk_parity --strategy v3 --history 2010 --start 2010-01-01
+                                                            # V3 数据往前延长到 2010 年（国内商品期货接老合约、
+                                                            # 国债期货上市后用国债 ETF 代替），从 2010 年开始回测
 """
 import argparse
 import itertools
@@ -90,15 +93,19 @@ def _main_v3(args):
                      run_v3)
     from .v3_data import CLASSES_V3, LABELS_V3, load_v3_weekly
 
-    print("读取数据（第一次运行要下载一千多个期货合约，需要十几分钟；之后用缓存）……", flush=True)
+    print("读取数据（第一次运行要下载一千多个期货合约，需要十几分钟"
+          + ("；--history 2010 还要再下载约两千八百个老合约" if args.history == "2010" else "")
+          + "；之后用缓存）……", flush=True)
     weekly, sig = load_v3_weekly(args.data_dir, args.refresh, args.cash_rate, args.tl_proxy_mult, args.foreign_lag,
-                                 carry_returns=not args.spot_returns, exec_delay=args.exec_delay)
+                                 carry_returns=not args.spot_returns, exec_delay=args.exec_delay,
+                                 history=args.history)
+    b_missing = args.b_macro_missing or ("neutral" if args.history == "2010" else "skip")
     p = V3Params(target_vol=args.target_vol, halflife=args.halflife, cash_rate=args.cash_rate,
                  engines=args.engines, engine_weights=args.engine_weights, buffer=args.buffer, scale=args.scale,
                  scale_window=args.scale_window, b_signal=args.b_signal, b_lags=args.b_lags,
                  b_strength=args.b_strength, a_trend=args.a_trend, a_carry=args.a_carry, a_caps=args.a_caps,
                  c_bonds=args.c_bonds, c_vol_days=args.c_vol_days, c_duration_cap=args.c_duration_cap,
-                 cn_rotation=args.cn_rotation, cn_rotation_tl=args.cn_rotation_tl,
+                 cn_rotation=args.cn_rotation, cn_rotation_tl=args.cn_rotation_tl, b_macro_missing=b_missing,
                  **({"trend_lookbacks": args.trend_lookbacks} if args.trend_lookbacks else {}))
     res = run_v3(weekly, sig, p, start=args.start, end=args.end)
     f2 = lambda v: f"{v:.2f}"
@@ -132,7 +139,10 @@ def _main_v3(args):
                                 if p.b_signal == "data" else "用价格代替宏观数据（旧做法）")
               + {"relative": f"；保留信号强弱（相对过去 {p.b_strength_window} 周的平均强度）",
                  "absolute": "；保留信号强弱（绝对强度，平均风险低于其他引擎）",
-                 "off": "；每周缩放到满风险"}[p.b_strength])
+                 "off": "；每周缩放到满风险"}[p.b_strength]
+              + ("；缺信用 K、资金 L 时按 0 算" if p.b_signal == "data" and p.b_macro_missing == "neutral" else ""))
+    if args.history == "2010":
+        print("数据：从 2010 年开始（国内商品期货 2019 年以前接老合约；国债期货上市后、2019 年以前用 5 年国债 ETF 代替）")
     print("组合缩放：" + ("每周按协方差缩放到目标波动" if p.scale == "dynamic" else
                       f"固定缩放系数（目标波动 ÷ 过去 {p.scale_window} 周事前波动的平均值）"))
     print("绩效：")
@@ -308,6 +318,13 @@ def main(argv=None):
                          "之间分配；long 一直按最强一档分配（对照）")
     ap.add_argument("--cn-rotation-tl", type=float, default=0.3,
                     help="期限轮动时 30 年期最多占中国国债多头的比例，默认 0.3")
+    ap.add_argument("--history", choices=["2019", "2010"], default="2019",
+                    help="V3 的数据从哪年开始：2019（默认）国内期货只用新浪现在提供的单合约；2010 国内商品期货接上 "
+                         "2009~2019 年的老合约，国债期货从上市日起用 5 年国债 ETF 代替。要从 2010 年开始回测时再加 "
+                         "--start 2010-01-01（不加时等四个引擎都能运行才开始）")
+    ap.add_argument("--b-macro-missing", choices=["skip", "neutral"],
+                    help="V3 引擎 B 宏观数据缺失时：skip 不运行；neutral 只要有增长 G、通胀 I，缺的信用 K、资金 L 按 0 算。"
+                         "默认 --history 2010 时 neutral，否则 skip")
     ap.add_argument("--spot-returns", action="store_true",
                     help="V3：外汇只算即期汇率、外国股指只算价格收益（旧口径）；默认外汇含利差、股指含股息率减当地利率")
     ap.add_argument("--exec-delay", type=int, default=0,

@@ -24,6 +24,8 @@
   板块之间风险均衡；保留信号强弱：信号弱时仓位按比例变小。强弱按相对值算：本周的强度（所有信号都是
   满分 ±1 时为 1）÷ 过去 156 周的平均强度，所以引擎 B 的长期平均风险和其他引擎一样（b_strength）。
   某个资产 4 周内出现反向的极端行情（超过 2 倍标准差）时，这个仓位清零。
+  G、I、K、L 有一个缺数据的周不运行；b_macro_missing="neutral" 时只要有 G、I，缺的 K、L 按 0 算
+  （信用 K 2019-04 才有，数据从 2010 年开始时用这个）。
   旧做法是 b_signal="proxy" + b_strength="off"：用价格代替宏观数据（工业品和中证500 代表增长，
   能化和农产品代表通胀，10 年国债期货代表货币条件），并且每周都缩放到满风险。
 引擎 C · 跨区风险平价
@@ -157,6 +159,8 @@ class V3Params:
                                       # "absolute" 所有信号都是满分时才是满风险（平均风险明显低于其他引擎）；
                                       # "off" 每周都缩放到满风险（旧做法）
     b_strength_window: int = 156      # b_strength="relative" 时取多少周的平均（不足时用已有的全部周）
+    b_macro_missing: str = "skip"     # 引擎 B 宏观分缺数据时："skip" G、I、K、L 有一个缺失就不运行；
+                                      # "neutral" 只要有 G、I，缺的 K、L 按 0（中性）算（数据从 2010 年开始时用）
     hedge_band: tuple = (0.25, 0.50)  # 引擎 D：股票风险占比在这个区间内，保护从 0 线性加到满
     hedge_risk: float = 0.5           # 引擎 D：保护满仓时，VIX 期货和避险资产各占引擎 D 多少单位波动
     buffer: float = 0.2               # 交易缓冲：仓位变化小于原仓位的这个比例时不交易
@@ -187,6 +191,8 @@ class V3Params:
             raise ValueError(f"b_strength 只能是 relative、absolute 或 off，收到 {self.b_strength}")
         if self.b_strength_window < 1:
             raise ValueError("b_strength_window 至少 1 周")
+        if self.b_macro_missing not in ("skip", "neutral"):
+            raise ValueError(f"b_macro_missing 只能是 skip 或 neutral，收到 {self.b_macro_missing}")
         if not self.trend_lookbacks or any(int(x) != x or x < 1 for x in self.trend_lookbacks):
             raise ValueError("trend_lookbacks 是不小于 1 的整数周数，至少一个")
         if self.a_trend not in ("strength", "sign"):
@@ -497,10 +503,15 @@ def _b_macro_proxy(ctx: _Ctx, assets) -> pd.Series:
     return pd.Series(macro)
 
 
-def _b_macro_data(ctx: _Ctx, assets) -> pd.Series:
-    """真实宏观数据：G 增长、I 通胀、K 信用、L 资金（正值 = 变松）、S 仓单收缩，都在 ±1 之间。"""
+def _b_macro_data(ctx: _Ctx, assets, missing: str = "skip") -> pd.Series:
+    """真实宏观数据：G 增长、I 通胀、K 信用、L 资金（正值 = 变松）、S 仓单收缩，都在 ±1 之间。
+
+    missing="skip"：四个有一个缺失就返回 None（引擎 B 这一周不运行）；"neutral"：G、I 都有时，缺的 K、L 按 0 算。
+    """
     f = ctx.pre["cn_macro"].loc[ctx.t]
     g, infl, k, liq = f["G"], f["I"], f["K"], f["L"]
+    if missing == "neutral" and np.isfinite([g, infl]).all():
+        k, liq = (x if np.isfinite(x) else 0.0 for x in (k, liq))
     if not np.isfinite([g, infl, k, liq]).all():
         return None
     macro = {}
@@ -535,7 +546,7 @@ def engine_b(ctx: _Ctx, p: V3Params) -> pd.Series:
     assets = _b_assets(ctx.avail)
     if not assets:
         return pd.Series(dtype=float)
-    macro = _b_macro_data(ctx, assets) if p.b_signal == "data" else _b_macro_proxy(ctx, assets)
+    macro = _b_macro_data(ctx, assets, p.b_macro_missing) if p.b_signal == "data" else _b_macro_proxy(ctx, assets)
     if macro is None:
         return pd.Series(dtype=float)
     own = pd.concat([np.sign(ctx.row(ctx.pre["cum"][L], assets)) for L in p.macro_lookbacks], axis=1).mean(axis=1)

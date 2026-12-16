@@ -8,17 +8,24 @@
 - 外汇：做多该货币、做空美元的即期汇率收益，加上两国短端利差，近似外汇远期 / 期货的收益
 - 短端利率：各央行的政策利率（国际清算银行 BIS 汇总的日度数据；欧元区 2024 年 9 月以前是主要再融资利率，
   比实际的货币市场利率高 0.25 ~ 0.5 个百分点；港元是基本利率）。人民币用一周 Shibor 过去 60 个交易日的平均，
-  2017 年起才有数据，之前人民币只算即期汇率
+  2015 年 3 月起才有（一周 Shibor 从 2014-12 开始，要先攒够 60 天），之前人民币只算即期汇率
 - 股息率：在美国上市的对应 ETF 过去 3 年的分红 ÷ 价格（复权价与收盘价之比的变化）
 - carry_returns=False 恢复旧口径：外汇只算即期汇率，外国股指只算价格收益
 - A股 ETF：复权价收益 − 人民币现金收益
 - 国内期货：新浪的主力连续合约没有复权，换月那天的价差会被当成收益。这里另外下载每个单合约，
   逐日找出主力连续对应的是哪个合约（收盘价和持仓量完全相同），收益都在同一个合约内部计算，
   换月不再产生跳空；同时用下一个合约的价格算期限结构（展期收益）。
-  新浪只保留 2019 年前后以来到期的合约，所以国内期货的数据从 2019 年开始。
+  新浪的这个接口只保留 2019 年前后以来到期的合约，所以默认国内期货的数据从 2019 年开始。
+- history="2010"：把数据往前延长到 2009 年（见 README“从 2010 年开始”）
+  - 国内商品期货：新浪另一个老接口还有 2009 ~ 2019 年到期的单合约（只有价格和成交量，没有持仓量），
+    按收盘价和成交量逐日识别主力合约，同样在合约内部算收益，接在 2019 年以后的数据前面
+  - 国债期货：2019 年以前的单合约哪里都下载不到。从各自上市日（5 年期 2013-09、10 年期 2015-03、
+    2 年期 2018-08）起，用上证 5 年国债 ETF（511010）的超额收益 × (期货波动 ÷ ETF 波动) 代替，
+    倍数用 2019 年 6 月以后两者都有数据的周收益算；30 年期仍是 10 年期 × 倍数
 - 收盘时间晚于 A股收盘（北京时间 15:00）的市场，用前一个交易日的收盘价（同 V2）
 
-下载结果缓存在 cache_dir/v3/ 下。第一次运行要下载约 60 个 Yahoo 序列和一千多个期货合约，需要十几分钟。
+下载结果缓存在 cache_dir/v3/ 下。第一次运行要下载约 60 个 Yahoo 序列和一千多个期货合约，需要十几分钟；
+history="2010" 第一次还要再下载约两千八百个老合约（缓存在 cache_dir/v3/sina_old/，以后不再更新）。
 """
 import io
 import time
@@ -136,6 +143,15 @@ SINA_FUT = {
 FIRST_CONTRACT_YEAR = 2019   # 新浪不再提供更早到期的合约
 SINA_WORKERS = 4             # 下载单个合约时的并发数
 TL_LISTED = pd.Timestamp("2023-04-21")
+
+# history="2010" 用的数据
+HISTORIES = ("2019", "2010")
+OLD_FIRST_YEAR = 2009                      # 老接口的单合约从哪年到期的开始下载
+HISTORY_FROM = pd.Timestamp("2009-01-01")  # 国内商品期货最早用到哪天
+BOND_PROXY = ("CN_BOND_ETF", "511010.SS")  # 上证 5 年国债 ETF，2013-03 上市
+BOND_LISTED = {"CN_5Y": pd.Timestamp("2013-09-06"), "CN_10Y": pd.Timestamp("2015-03-20"),
+               "CN_2Y": pd.Timestamp("2018-08-17")}
+BOND_SCALE_FROM = pd.Timestamp("2019-06-01")   # 期货和 ETF 的波动之比从哪天起算
 
 LABELS_V3 = {
     "US_EQ": "标普500", "US_TECH": "纳指100", "US_SMALL": "罗素2000", "EU_EQ": "欧洲斯托克50", "UK_EQ": "富时100",
@@ -258,16 +274,42 @@ def accrual(dates: pd.DatetimeIndex, rate: pd.Series) -> pd.Series:
     return pd.Series(np.nan_to_num(start) * days / 365, index=dates[1:])
 
 
-def _parse_sina_frame(raw: bytes) -> pd.DataFrame:
-    """新浪期货日线 → DataFrame(close, oi)，没有数据时返回空表。"""
+def _parse_sina_frame(raw: bytes, second: str = "oi") -> pd.DataFrame:
+    """新浪期货日线 → DataFrame(close, oi)；second="volume" 时第二列换成成交量。没有数据时返回空表。"""
     import json
     import re
     m = re.search(r"\((\[.*\])\)", raw.decode("utf-8", errors="ignore"), re.S)
     rows = json.loads(m.group(1)) if m else []
     if not rows:
-        return pd.DataFrame(columns=["close", "oi"], index=pd.DatetimeIndex([], name="date"))
-    df = pd.DataFrame({"close": [float(r["c"]) for r in rows], "oi": [float(r["p"]) for r in rows]},
+        return pd.DataFrame(columns=["close", second], index=pd.DatetimeIndex([], name="date"))
+    field = {"oi": "p", "volume": "v"}[second]
+    df = pd.DataFrame({"close": [float(r["c"]) for r in rows], second: [float(r[field]) for r in rows]},
                       index=pd.DatetimeIndex(pd.to_datetime([r["d"] for r in rows]), name="date"))
+    return df[~df.index.duplicated(keep="last")].sort_index()
+
+
+def sina_old_url(symbol: str) -> str:
+    """新浪期货的老接口：还保留 2019 年以前到期的单合约。"""
+    return ("https://stock2.finance.sina.com.cn/futures/api/json.php/"
+            f"IndexService.getInnerFuturesDailyKLine?symbol={symbol}")
+
+
+def _parse_sina_old(raw: bytes) -> pd.DataFrame:
+    """老接口的日线（[[日期, 开, 高, 低, 收, 成交量], ...]，没有持仓量）→ DataFrame(close, volume)。
+    收盘价缺失或为 0 时记为缺失；没有数据（返回 null）时是空表。"""
+    import json
+    text = raw.decode("utf-8", errors="ignore").strip()
+    try:
+        rows = json.loads(text) if text else []
+    except ValueError:
+        rows = []
+    rows = [r for r in (rows or []) if isinstance(r, list) and len(r) >= 6 and r[0] and r[0] != "0000-00-00"]
+    if not rows:
+        return pd.DataFrame(columns=["close", "volume"], index=pd.DatetimeIndex([], name="date"))
+    num = lambda x: float(x) if x not in (None, "") else np.nan
+    df = pd.DataFrame({"close": [num(r[4]) for r in rows], "volume": [num(r[5]) for r in rows]},
+                      index=pd.DatetimeIndex(pd.to_datetime([r[0] for r in rows]), name="date"))
+    df["close"] = df["close"].where(df["close"] > 0)
     return df[~df.index.duplicated(keep="last")].sort_index()
 
 
@@ -282,6 +324,23 @@ def _sina(symbol: str, cache: Path, refresh: bool) -> pd.DataFrame:
     return df
 
 
+def _sina_old(symbol: str, cache: Path, main: bool = False) -> pd.DataFrame:
+    """history="2010" 用的老数据，缓存在 cache/sina_old/ 下，只下载一次（2019 年以前的历史不会再变）。
+    main=True：主力连续（代码 + "0"）的收盘价和成交量；否则是老接口的单合约。"""
+    path = cache / "sina_old" / f"{symbol}.csv"
+    if path.exists():
+        df = pd.read_csv(path, index_col=0, parse_dates=True)
+    else:
+        raw = _download(sina_url(symbol) if main else sina_old_url(symbol))
+        df = _parse_sina_frame(raw, "volume") if main else _parse_sina_old(raw)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        df.to_csv(path, index_label="date")
+        time.sleep(0.05)
+    if len(df):
+        df["close"] = df["close"].where(df["close"] > 0)
+    return df
+
+
 def _month_key(symbol: str, root: str) -> int:
     """合约代码 → 到期月份序号（年 × 12 + 月），如 RB2105 → 2021*12+5。"""
     yymm = symbol[len(root):]
@@ -290,6 +349,9 @@ def _month_key(symbol: str, root: str) -> int:
 
 def _contract_symbols(root: str, months, first_year: int, last_year: int) -> list:
     return [f"{root}{y % 100:02d}{m:02d}" for y in range(first_year, last_year + 1) for m in months]
+
+
+EMPTY_CONTINUOUS = ("ret", "carry", "contract")
 
 
 def build_continuous(root: str, months, cache_dir=DEFAULT_CACHE, refresh: bool = False,
@@ -305,30 +367,59 @@ def build_continuous(root: str, months, cache_dir=DEFAULT_CACHE, refresh: bool =
     today = pd.Timestamp.today().normalize() if today is None else today
     # refresh=True 时重新下载主力连续和还没到期的合约；已到期的合约不会再变，只下载一次
     main = _sina(f"{root}0", cache, refresh)
+
+    def fetch(sym):
+        expired = _month_key(sym, root) < today.year * 12 + today.month
+        return _sina(sym, cache, refresh and not expired)
+
+    return _stitch(root, months, main, fetch, "oi", FIRST_CONTRACT_YEAR, today.year + 1)
+
+
+def build_continuous_old(root: str, months, cache_dir=DEFAULT_CACHE, first_year: int = OLD_FIRST_YEAR,
+                         last_year: int = FIRST_CONTRACT_YEAR) -> pd.DataFrame:
+    """2019 年以前的主力连续（history="2010" 用），返回的列和 build_continuous 相同。
+
+    老接口的单合约没有持仓量，改用收盘价和成交量都和主力连续相同来识别主力合约；其余同 build_continuous。
+    老接口个别合约在休市日也有零星记录（比如 2015 年春节假期里一天 4 手的成交），只保留主力连续有行情的日子。
+    """
+    cache = Path(cache_dir) / "v3"
+    main = _sina_old(f"{root}0", cache, main=True)
+    if not len(main):
+        return pd.DataFrame(columns=list(EMPTY_CONTINUOUS))
+
+    def fetch(sym):
+        df = _sina_old(sym, cache)
+        return df[df.index.isin(main.index)] if len(df) else df
+
+    return _stitch(root, months, main, fetch, "volume", first_year, last_year)
+
+
+def _stitch(root: str, months, main: pd.DataFrame, fetch, col: str, first_year: int, last_year: int) -> pd.DataFrame:
+    """逐日找出主力连续对应的单合约（收盘价和 col 列都相同），在合约内部算收益、对下一个合约算展期收益。
+
+    fetch(合约代码) 返回这个合约的 DataFrame(close, col)；先下载 months 里各月份的合约，
+    有对不上的日子再补下载那几年所有月份的合约。
+    """
     contracts = {}
 
     def fetch_all(symbols):
         """并发下载（4 个线程，和逐个下载相比快 3~4 倍），已经下载过的跳过。"""
-        def one(sym):
-            expired = _month_key(sym, root) < today.year * 12 + today.month
-            return sym, _sina(sym, cache, refresh and not expired)
-
         todo = [s for s in symbols if s not in contracts]
         with ThreadPoolExecutor(max_workers=SINA_WORKERS) as ex:
-            for sym, df in ex.map(one, todo):
+            for sym, df in zip(todo, ex.map(fetch, todo)):
                 if len(df):
                     contracts[sym] = df
 
-    fetch_all(_contract_symbols(root, months, FIRST_CONTRACT_YEAR, today.year + 1))
+    fetch_all(_contract_symbols(root, months, first_year, last_year))
     if not contracts:
-        return pd.DataFrame(columns=["ret", "carry", "contract"])
+        return pd.DataFrame(columns=list(EMPTY_CONTINUOUS))
 
     def match_all():
         closes = pd.DataFrame({s: d["close"] for s, d in contracts.items()})
-        ois = pd.DataFrame({s: d["oi"] for s, d in contracts.items()})
-        m = main.loc[main.index >= closes.index.min()]
-        cl, oi = closes.reindex(m.index), ois.reindex(m.index)
-        hit = cl.sub(m["close"], axis=0).abs().lt(1e-6) & oi.sub(m["oi"], axis=0).abs().lt(0.5)
+        other = pd.DataFrame({s: d[col] for s, d in contracts.items()})
+        m = main.loc[(main.index >= closes.index.min()) & (main.index <= closes.index.max())]
+        cl, ot = closes.reindex(m.index), other.reindex(m.index)
+        hit = cl.sub(m["close"], axis=0).abs().lt(1e-6) & ot.sub(m[col], axis=0).abs().lt(0.5)
         return hit.idxmax(axis=1).where(hit.any(axis=1)), closes
 
     found, closes = match_all()
@@ -337,13 +428,16 @@ def build_continuous(root: str, months, cache_dir=DEFAULT_CACHE, refresh: bool =
     missing = found.loc[first:][found.loc[first:].isna()].index if first is not None else []
     if len(missing):  # 主力落在不常见的月份时，补下载附近月份的合约再匹配一次
         years = sorted({d.year for d in missing} | {d.year + 1 for d in missing})
-        fetch_all(_contract_symbols(root, ALL_MONTHS, max(FIRST_CONTRACT_YEAR, years[0]), years[-1]))
-        found, closes = match_all()
+        lo, hi = max(first_year, years[0]), min(last_year, years[-1])
+        if lo <= hi:
+            fetch_all(_contract_symbols(root, ALL_MONTHS, lo, hi))
+            found, closes = match_all()
     # 前面几天可能还对不上（主力还是新浪已经不提供的老合约），从第一次对上开始
     first = found.first_valid_index()
     if first is None:
-        return pd.DataFrame(columns=["ret", "carry", "contract"])
+        return pd.DataFrame(columns=list(EMPTY_CONTINUOUS))
     found = found.loc[first:].ffill()
+    closes = closes.reindex(closes.index.union(found.index))
 
     prev = closes.shift(1)
     rows = []
@@ -361,6 +455,50 @@ def build_continuous(root: str, months, cache_dir=DEFAULT_CACHE, refresh: bool =
     return out
 
 
+def splice_before(new: pd.DataFrame, old: pd.DataFrame, since=HISTORY_FROM) -> pd.DataFrame:
+    """把 old 里 new 有收益之前的部分（从 since 起，只取周一到周五）接在 new 前面。"""
+    if not len(old) or not old["ret"].notna().any():
+        return new
+    first = new["ret"].first_valid_index() if len(new) else None
+    old = old.loc[since:] if first is None else old.loc[since:first - pd.Timedelta(days=1)]
+    old = old[old.index.dayofweek < 5]
+    if not old["ret"].notna().any():
+        return new
+    return pd.concat([old, new.loc[first:] if first is not None else new.iloc[:0]]).sort_index()
+
+
+def bond_proxy(daily: pd.DataFrame, etf_px: pd.Series, cash_rate: float = 0.016, listed: dict = None,
+               scale_from=BOND_SCALE_FROM):
+    """国债期货上市之后、单合约数据开始之前，用 5 年国债 ETF 的超额收益 × (期货波动 ÷ ETF 波动) 补上。
+
+    倍数 = 两者都有数据（scale_from 以后）的周收益标准差之比；重合不到 52 周的资产不补。
+    返回 (补好的日度收益, {资产: 倍数})。
+    """
+    listed = BOND_LISTED if listed is None else listed
+    px = etf_px.dropna()
+    px = px[px > 0]
+    etf = px.pct_change().iloc[1:]
+    etf = etf[etf.abs() < 0.5] - cash_rate / TRADING_DAYS
+    weekly = lambda x: (1 + x.fillna(0)).resample("W-FRI").prod() - 1
+    scales = {}
+    for a, day in listed.items():
+        real = daily[a].dropna() if a in daily else pd.Series(dtype=float)
+        if not len(real) or not len(etf):
+            continue
+        both = pd.concat([weekly(etf).rename("etf"), weekly(real).rename("fut")], axis=1).dropna()
+        both = both.loc[pd.Timestamp(scale_from):]
+        if len(both) < 52:
+            continue
+        k = float(both["fut"].std() / both["etf"].std())
+        fill = etf.loc[pd.Timestamp(day):real.index[0] - pd.Timedelta(days=1)] * k
+        if not len(fill):
+            continue
+        daily = daily.reindex(daily.index.union(fill.index))
+        daily.loc[fill.index, a] = fill
+        scales[a] = k
+    return daily, scales
+
+
 def shift_bdays(r: pd.Series, n: int) -> pd.Series:
     """日收益的日期往后挪 n 个交易日。周末的特别交易日（比如印度预算日的周六）挪完会和周五撞在同一天，复利合并。"""
     r = r.copy()
@@ -370,9 +508,14 @@ def shift_bdays(r: pd.Series, n: int) -> pd.Series:
 
 def load_v3_daily(cache_dir=DEFAULT_CACHE, refresh: bool = False, cash_rate: float = 0.016,
                   tl_proxy_mult: float = 2.3, foreign_lag: int = 1, verbose: bool = False,
-                  carry_returns: bool = True, macro_dir=None):
+                  carry_returns: bool = True, macro_dir=None, history: str = "2019"):
     """日度超额收益（所有资产）、国内期货的日度展期收益、辅助序列（收益率、VIX、美元指数）、
-    引擎 A 外汇和股指的年化持有收益（carry_rates 的结果；carry_returns=False 时为空表）。"""
+    引擎 A 外汇和股指的年化持有收益（carry_rates 的结果；carry_returns=False 时为空表）。
+
+    history="2010"：国内商品期货接上 2009 ~ 2019 年的老合约，国债期货从上市日起用国债 ETF 代替（见模块说明）。
+    """
+    if history not in HISTORIES:
+        raise ValueError(f"history 只能是 {' 或 '.join(HISTORIES)}，收到 {history}")
     cache = Path(cache_dir) / "v3"
     aux = pd.DataFrame({k: _yahoo(k, t, cache, refresh) for k, t in YAHOO_AUX.items()}).sort_index()
     usd = (aux["USD_CASH"].dropna() / 100 / US_TRADING_DAYS)
@@ -402,13 +545,17 @@ def load_v3_daily(cache_dir=DEFAULT_CACHE, refresh: bool = False, cash_rate: flo
         elif kind == "cny":
             r = r - cny
         rets[name] = r if name in EARLY_CLOSE or not foreign_lag else shift_bdays(r, foreign_lag)
-    for name, (root, _cls, _sec, months) in SINA_FUT.items():
+    for name, (root, cls, _sec, months) in SINA_FUT.items():
         if verbose:
             print(f"  国内期货 {root} ...", flush=True)
         df = build_continuous(root, months, cache_dir, refresh)
+        if history == "2010" and cls == "商品":
+            df = splice_before(df, build_continuous_old(root, months, cache_dir))
         rets[name] = df["ret"].dropna()
         carry[name] = df["carry"]
     daily = pd.DataFrame(rets).sort_index()
+    if history == "2010":
+        daily, _ = bond_proxy(daily, _yahoo(*BOND_PROXY, cache, refresh), cash_rate)
     # 30年国债期货上市之前，用 10年国债期货 × 倍数代替（同 V1 / V2）
     proxy = tl_proxy_mult * daily["CN_10Y"]
     daily["CN_30Y"] = daily["CN_30Y"].where(daily.index >= TL_LISTED, proxy)
@@ -426,8 +573,8 @@ def to_weekly(daily: pd.DataFrame) -> pd.DataFrame:
 
 def load_v3_weekly(cache_dir=DEFAULT_CACHE, refresh: bool = False, cash_rate: float = 0.016,
                    tl_proxy_mult: float = 2.3, foreign_lag: int = 1, verbose: bool = False,
-                   carry_returns: bool = True, exec_delay: int = 0, macro_dir=None):
-    """返回 (周度超额收益, 周度信号用数据)。信号用数据是一个 dict：
+                   carry_returns: bool = True, exec_delay: int = 0, macro_dir=None, history: str = "2019"):
+    """返回 (周度超额收益, 周度信号用数据)。history="2010" 把国内期货往前延长（见 load_v3_daily）。信号用数据是一个 dict：
 
     - carry：国内期货每周最后一个交易日的年化展期收益
     - carry_a：引擎 A 外汇、股指的年化持有收益（利差、股息率 − 利率；carry_returns=False 时没有）
@@ -439,7 +586,7 @@ def load_v3_weekly(cache_dir=DEFAULT_CACHE, refresh: bool = False, cash_rate: fl
       （日收益整体往前挪 exec_delay 天再按周复利）；run_v3 用它算盈亏，信号仍用周度超额收益
     """
     daily, carry, aux, carry_a = load_v3_daily(cache_dir, refresh, cash_rate, tl_proxy_mult, foreign_lag, verbose,
-                                               carry_returns, macro_dir)
+                                               carry_returns, macro_dir, history)
     weekly = to_weekly(daily)
     if len(weekly) and daily.index.max() < weekly.index[-1]:
         weekly = weekly.iloc[:-1]  # 最后一周还没走完
