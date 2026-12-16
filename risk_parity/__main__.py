@@ -22,6 +22,7 @@
   python -m risk_parity --strategy v3 --c-bonds 30y         # V3 引擎 C 改回旧做法（中国国债只用 30 年期）
   python -m risk_parity --strategy v3 --c-vol-days 20       # V3 引擎 C 按事前波动和最近 20 个交易日实际波动的较大者缩放
   python -m risk_parity --strategy v3 --c-duration-cap 10   # V3 引擎 C 的中国国债久期不超过 10 年
+  python -m risk_parity --strategy v3 --cn-rotation trend   # V3 引擎 B、C 的中国国债按 10 年期趋势在 2/5/10/30 年期之间轮动
 """
 import argparse
 import itertools
@@ -97,6 +98,7 @@ def _main_v3(args):
                  scale_window=args.scale_window, b_signal=args.b_signal, b_lags=args.b_lags,
                  b_strength=args.b_strength, a_trend=args.a_trend, a_carry=args.a_carry, a_caps=args.a_caps,
                  c_bonds=args.c_bonds, c_vol_days=args.c_vol_days, c_duration_cap=args.c_duration_cap,
+                 cn_rotation=args.cn_rotation, cn_rotation_tl=args.cn_rotation_tl,
                  **({"trend_lookbacks": args.trend_lookbacks} if args.trend_lookbacks else {}))
     res = run_v3(weekly, sig, p, start=args.start, end=args.end)
     f2 = lambda v: f"{v:.2f}"
@@ -119,6 +121,9 @@ def _main_v3(args):
               + (f"；按事前波动和最近 {p.c_vol_days} 个交易日实际波动的较大者缩放" if p.c_vol_days
                  else "；只按事前波动缩放")
               + (f"；中国国债久期上限 {p.c_duration_cap:g} 年" if p.c_duration_cap else ""))
+    if p.cn_rotation != "off" and ("B" in p.engines or "C" in p.engines):
+        print("中国国债期限轮动（引擎 B、C）：" + ("按 10 年期国债期货的趋势在 2/5/10/30 年期之间分配" if p.cn_rotation == "trend"
+                                       else "一直按最强一档分配（对照）") + f"，30 年期最多 {p.cn_rotation_tl:.0%}")
     print("收益口径：" + ("外汇只算即期汇率，外国股指只算价格收益（旧口径）" if args.spot_returns
                       else "外汇含两国利差，外国股指含股息率减当地利率")
           + (f"；信号出来后晚 {args.exec_delay} 个交易日成交" if args.exec_delay else "；用算信号的收盘价成交"))
@@ -298,6 +303,11 @@ def main(argv=None):
     ap.add_argument("--c-duration-cap", type=float,
                     help="V3 引擎 C 中国国债的久期上限（年，按单独运行、10%% 波动时的仓位计；10 年期按 8 年、5 年期按 4.5 年、"
                          "30 年期按 18 年算），默认不设")
+    ap.add_argument("--cn-rotation", choices=["off", "trend", "long"], default="off",
+                    help="V3 引擎 B、C 的中国国债期限轮动：off（默认）不用；trend 按 10 年期国债期货的趋势在 2/5/10/30 年期"
+                         "之间分配；long 一直按最强一档分配（对照）")
+    ap.add_argument("--cn-rotation-tl", type=float, default=0.3,
+                    help="期限轮动时 30 年期最多占中国国债多头的比例，默认 0.3")
     ap.add_argument("--spot-returns", action="store_true",
                     help="V3：外汇只算即期汇率、外国股指只算价格收益（旧口径）；默认外汇含利差、股指含股息率减当地利率")
     ap.add_argument("--exec-delay", type=int, default=0,
@@ -340,6 +350,8 @@ def main(argv=None):
         ap.error("--c-vol-days 是 0（不用）或不小于 2 的整数")
     if args.c_duration_cap is not None and args.c_duration_cap <= 0:
         ap.error("--c-duration-cap 要大于 0")
+    if not 0 <= args.cn_rotation_tl <= 1:
+        ap.error("--cn-rotation-tl 在 0 到 1 之间")
     if args.strategy == "v3":
         return _main_v3(args)
 

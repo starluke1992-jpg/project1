@@ -5,9 +5,10 @@ import pytest
 
 from risk_parity import v3_data
 from risk_parity.v3 import (A_ASSETS, A_CARRY_GROUPS, B_ASSETS, CN_BOND_DURATION, CN_COMM_FUT, GL_COMM, US_BONDS,
-                            V3Params, _a_carry, _a_trend, _buffer, _c_core, _Ctx, _precompute, c_budgets,
-                            class_attribution, diversification, engine_a, engine_b, engine_c, engine_d,
-                            engine_attribution, engine_stats, ewma_corr, recent_vol, run_v3)
+                            V3Params, _a_carry, _a_trend, _buffer, _c_core, _cn_rotate, _Ctx, _precompute,
+                            c_budgets, class_attribution, cn_duration_score, cn_split, diversification, engine_a,
+                            engine_b, engine_c, engine_d, engine_attribution, engine_stats, ewma_corr, recent_vol,
+                            run_v3)
 from risk_parity.v3_data import CLASSES_V3, EQ_CARRY, FX_CCY, SINA_FUT, shift_bdays
 
 VOL = {"股票": 0.18, "债券": 0.05, "外汇": 0.08, "商品": 0.25, "黄金": 0.15, "波动率": 0.7}
@@ -503,6 +504,80 @@ def test_engine_c_duration_cap(data):
     pd.testing.assert_series_equal(engine_c(ctx, V3Params(c_vol_days=0, c_duration_cap=dur + 1), R), base)
 
 
+def test_cn_split():
+    dur = pd.Series(CN_BOND_DURATION)
+    for sc in (0.0, 0.2, 0.5, 0.8, 1.0):
+        for ok in (True, False):
+            w = cn_split(sc, ok)
+            assert w.sum() == pytest.approx(1.0) and (w >= -1e-12).all()
+            assert ok or w["CN_30Y"] == 0
+    assert cn_split(0.0, True).round(6).to_dict() == {"CN_2Y": 0.65, "CN_5Y": 0.30, "CN_10Y": 0.05, "CN_30Y": 0.0}
+    assert cn_split(0.5, True).round(6).to_dict() == {"CN_2Y": 0.10, "CN_5Y": 0.45, "CN_10Y": 0.45, "CN_30Y": 0.0}
+    assert cn_split(1.0, True).round(6).to_dict() == {"CN_2Y": 0.0, "CN_5Y": 0.15, "CN_10Y": 0.55, "CN_30Y": 0.30}
+    assert cn_split(1.0, False)["CN_10Y"] == pytest.approx(0.85)              # 30 年期上市前给 10 年期
+    assert cn_split(1.0, True, 0.0)["CN_30Y"] == 0
+    durs = [float(cn_split(sc, True) @ dur) for sc in np.linspace(0, 1, 11)]
+    assert all(np.diff(durs) > 0)                                              # 趋势越强久期越长
+
+
+def test_cn_duration_score():
+    rng = np.random.default_rng(3)
+    idx = pd.bdate_range("2019-01-01", periods=600)
+    up = pd.Series(0.0004 + rng.normal(0, 0.001, len(idx)), index=idx)
+    sc_up, sc_dn = cn_duration_score(up), cn_duration_score(-up)
+    assert sc_up.between(0, 1).all() and sc_dn.between(0, 1).all()
+    assert sc_up.iloc[300:].mean() > 0.75 and sc_dn.iloc[300:].mean() < 0.05
+    assert (sc_up.iloc[:2] == 0.5).all()                                       # 滞后 2 个交易日，开头没有分数
+    later = up.copy()
+    later.iloc[400:] = -0.01                                                   # 只用 2 天以前的数据
+    pd.testing.assert_series_equal(cn_duration_score(later).iloc[:402], sc_up.iloc[:402])
+    # 急涨后减半
+    k = next(i for i in range(320, 580) if (sc_up.iloc[i:i + 8] == 1).all())
+    spike = up.copy()
+    spike.iloc[k:k + 5] = 0.01
+    assert cn_duration_score(spike).iloc[k + 6] == 0.5 and sc_up.iloc[k + 6] == 1
+
+
+def test_cn_rotate():
+    from types import SimpleNamespace
+    days = pd.bdate_range("2023-01-02", "2023-12-29")
+    pre = {"cn_score": pd.Series(1.0, index=days)}
+    p = V3Params(cn_rotation="trend")
+    w = pd.Series({"CN_10Y": 2.0, "CN_5Y": 1.0, "CN_2Y": -0.4, "US_EQ": 0.7})
+    avail = {"CN_2Y", "CN_5Y", "CN_10Y", "CN_30Y", "US_EQ"}
+    before = SimpleNamespace(t=pd.Timestamp("2023-03-31"), avail=avail, pre=pre)
+    after = SimpleNamespace(t=pd.Timestamp("2023-06-30"), avail=avail, pre=pre)
+    pools = []
+    out = _cn_rotate(before, w, p, pools, short_scale=True)
+    assert out["US_EQ"] == 0.7                                                 # 只动中国国债
+    assert out[[a for a in out.index if a.startswith("CN_")]].clip(lower=0).sum() == pytest.approx(3.0)
+    assert "CN_30Y" not in out and out["CN_10Y"] == pytest.approx(0.85 * 3)   # 上市前没有 30 年期
+    assert "CN_2Y" not in out                                                  # 分数 1：B 的空头乘以 0、2 年期多头 0
+    out = _cn_rotate(after, w * 0.5, p, pools, short_scale=False)
+    assert pools == [3.0, 1.5]
+    assert out["CN_30Y"] == pytest.approx(0.3 * 2.25)                          # 多头合计取最近几周的平均
+    assert out["CN_2Y"] == pytest.approx(-0.2)                                 # 不缩空头（引擎 C）
+    pre["cn_score"][:] = 0.0
+    out = _cn_rotate(after, w, V3Params(cn_rotation="long"), [], short_scale=True)
+    assert out["CN_30Y"] == pytest.approx(0.9)                                 # long：不看分数
+    out = _cn_rotate(after, w, p, [], short_scale=True)
+    assert out["CN_2Y"] == pytest.approx(0.65 * 3 - 0.4)
+    no2 = SimpleNamespace(t=after.t, avail=avail - {"CN_2Y"}, pre=pre)
+    pd.testing.assert_series_equal(_cn_rotate(no2, w, p, [], True), w)        # 期限不全时不轮动
+
+
+def test_run_v3_cn_rotation(data, result):
+    weekly, sig = data
+    with pytest.raises(ValueError):
+        run_v3(weekly, sig, V3Params(cn_rotation="trend"))                     # 需要日度数据
+    res = run_v3(weekly, sig, V3Params(cn_rotation="long"))
+    cn = [a for a in ("CN_2Y", "CN_5Y", "CN_10Y", "CN_30Y") if a in res.weights]
+    assert not res.weights[cn].abs().sum().sum() == pytest.approx(result.weights[cn].abs().sum().sum())
+    pd.testing.assert_frame_equal(res.engine_returns[["A"]], result.engine_returns[["A"]])   # A 不做中国国债
+    daily = _daily_for(weekly, 0.003)
+    run_v3(weekly, dict(sig, daily=daily), V3Params(cn_rotation="trend"))
+
+
 def test_engine_d_hedge_turns_on_with_equity_risk(data):
     weekly, sig = data
     p = V3Params()
@@ -678,14 +753,15 @@ def test_cli_a_options():
 
 def test_cli_c_options_rejected_before_loading_data():
     from risk_parity.__main__ import main
-    for argv in (["--c-vol-days", "1"], ["--c-vol-days", "-3"], ["--c-duration-cap", "0"], ["--c-bonds", "10y"]):
+    for argv in (["--c-vol-days", "1"], ["--c-vol-days", "-3"], ["--c-duration-cap", "0"], ["--c-bonds", "10y"],
+                 ["--cn-rotation", "on"], ["--cn-rotation-tl", "1.5"], ["--cn-rotation-tl", "-0.1"]):
         with pytest.raises(SystemExit):
             main(["--strategy", "v3", *argv])
 
 
 def test_v3_params_c_validation():
     for bad in (dict(c_bonds="10y"), dict(c_vol_days=1), dict(c_vol_days=-5), dict(c_vol_days=2.5),
-                dict(c_duration_cap=0), dict(c_duration_cap=-1.0)):
+                dict(c_duration_cap=0), dict(c_duration_cap=-1.0), dict(cn_rotation="on"), dict(cn_rotation_tl=1.2)):
         with pytest.raises(ValueError):
             V3Params(**bad)
     V3Params(c_bonds="30y", c_vol_days=0, c_duration_cap=10)

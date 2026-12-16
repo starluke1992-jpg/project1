@@ -33,6 +33,13 @@
   可选：c_vol_days > 0 时按事前波动和最近几个交易日的实际波动取大者缩放（近期波动突然放大时马上降风险）；
   c_duration_cap 给中国国债加一个久期上限。
   旧做法是 c_bonds="30y"：中国国债只用 30 年期（即 V2 的风险平价部分）。
+可选 · 中国国债期限轮动（cn_rotation，引擎 B、C；参考另一份四引擎研究的做法）
+  每周把引擎的中国国债多头合计（取最近 13 周的平均）重新分到 2、5、10、30 年期：
+  10 年期国债期货在 63、126、252 个交易日的通道里突破新高记 1、新低记 0、其余沿用上次，三个取平均；
+  最近 5 天涨幅超过 1.5 倍标准差时分数减半；用 2 个交易日以前的分数。分数 0 / 0.5 / 1 时
+  2、5、10、30 年期的比例是 65/30/5/0、10/45/45/0、0/15/55/30（30 年期上限 cn_rotation_tl，中间线性插值；
+  30 年期国债期货 2023-04 上市以前这部分给 10 年期）。引擎 B 的中国国债空头乘以（1 − 分数）。
+  cn_rotation="long" 是对照：不看趋势，一直按分数 1 分配。
 引擎 D · 宏观传导与尾部保护
   1）用“驱动市场”的走势交易“被驱动的市场”：美元、美债收益率、原油、基本金属、VIX 的 13 / 26 周走势
      按固定的经济关系（比如美元走强 → 做空商品，收益率上行、VIX 上升 → 做空股票）决定仓位方向；
@@ -54,7 +61,7 @@ import pandas as pd
 
 from . import cn_macro
 from .engine import WEEKS, erc_weights, ewma_cov
-from .v3_data import CLASSES_V3, LABELS_V3, SECTORS_CN, SINA_FUT
+from .v3_data import CLASSES_V3, LABELS_V3, SECTORS_CN, SINA_FUT, TL_LISTED
 
 ENGINES = ("A", "B", "C", "D")
 ENGINE_NAMES = {"A": "A 动量与期限结构", "B": "B 中国宏观", "C": "C 跨区风险平价", "D": "D 宏观传导与尾部保护"}
@@ -86,6 +93,8 @@ C_GROUPS = {
 C_CN_BONDS = {"5y10y": ("CN_10Y", "CN_5Y"), "30y": ("CN_30Y",)}
 # 久期上限用的修正久期（年）：国债期货最便宜可交割券的大致水平
 CN_BOND_DURATION = {"CN_2Y": 1.9, "CN_5Y": 4.5, "CN_10Y": 8.0, "CN_30Y": 18.0}
+CN_ROT_CHANNELS = (63, 126, 252)      # 期限轮动：10 年期国债期货趋势分数的通道长度（交易日）
+CN_ROT_POOL_WEEKS = 13                # 期限轮动：中国国债多头合计取最近几周的平均
 HEDGE_SAFE = ("US_10Y", "GL_GOLD", "JPY")
 
 # 引擎 D 的“宏观传导”：被驱动的一组资产 ← [(驱动因子, 方向)]
@@ -133,6 +142,9 @@ class V3Params:
                                       # 实际波动取大者。需要 sig["daily"]（日度超额收益），没有时只看事前波动
     c_duration_cap: float = None      # 引擎 C 中国国债的久期上限（年，按单独运行、目标波动 engine_vol 时的仓位计）；
                                       # 超过时只把中国国债等比例缩小，腾出的风险不分给别的资产。None 不设
+    cn_rotation: str = "off"          # 引擎 B、C 的中国国债期限轮动："off" 不用；"trend" 按 10 年期国债期货的趋势
+                                      # 在 2/5/10/30 年期之间分配；"long" 一直按最强一档分配（对照）。需要 sig["daily"]
+    cn_rotation_tl: float = 0.3       # 期限轮动时 30 年期最多占中国国债多头的比例
     xs_lookback: int = 52
     xs_skip: int = 4
     macro_lookbacks: tuple = (13, 26)
@@ -190,6 +202,10 @@ class V3Params:
             raise ValueError("c_vol_days 是 0（不用）或不小于 2 的整数天数")
         if self.c_duration_cap is not None and not 0 < float(self.c_duration_cap) < np.inf:
             raise ValueError("c_duration_cap 是正数（年）或 None")
+        if self.cn_rotation not in ("off", "trend", "long"):
+            raise ValueError(f"cn_rotation 只能是 off、trend 或 long，收到 {self.cn_rotation}")
+        if not 0 <= float(self.cn_rotation_tl) <= 1:
+            raise ValueError("cn_rotation_tl 在 0 到 1 之间")
         if self.engine_weights:
             bad = set(self.engine_weights) - set(self.engines)
             if bad:
@@ -308,6 +324,11 @@ def _precompute(R: pd.DataFrame, sig: dict, p: V3Params) -> dict:
     count = R.notna().cumsum()
     pre = {"cum": cum, "sd_w": sd_w, "count": count}
     pre["daily"] = sig.get("daily")          # 日度超额收益（引擎 C 的近期波动用）；没有时为 None
+    if p.cn_rotation == "trend":
+        d = pre["daily"]
+        if d is None or "CN_10Y" not in d:
+            raise ValueError('cn_rotation="trend" 需要 sig["daily"] 里有 CN_10Y 的日度收益')
+        pre["cn_score"] = cn_duration_score(d["CN_10Y"])
 
     # 截面动量：过去 xs_lookback 周、去掉最近 xs_skip 周的累计收益，除以年化波动
     mom = np.expm1(lr.rolling(p.xs_lookback - p.xs_skip, min_periods=p.xs_lookback - p.xs_skip).sum()
@@ -599,6 +620,52 @@ def engine_c(ctx: _Ctx, p: V3Params, R: pd.DataFrame) -> pd.Series:
     return w
 
 
+def _channel(x: pd.Series, n: int) -> pd.Series:
+    """通道突破：收盘创 n 日新高记 1、新低记 −1，其余沿用上一次，还没有突破过时为 0。"""
+    z = (x >= x.rolling(n).max()) * 1.0 - (x <= x.rolling(n).min()) * 1.0
+    return z.replace(0.0, np.nan).ffill().fillna(0.0)
+
+
+def cn_duration_score(r10: pd.Series) -> pd.Series:
+    """期限轮动的趋势分数（0 ~ 1，交易日序列，已经滞后 2 个交易日）：10 年期国债期货在 CN_ROT_CHANNELS 个
+    通道里的位置（新高 1、新低 0）取平均；最近 5 天的涨幅超过 1.5 倍标准差时减半。"""
+    tr = r10.dropna()
+    lvl = (1 + tr).cumprod()
+    slow = sum((_channel(lvl, n) + 1) * 0.5 for n in CN_ROT_CHANNELS) / len(CN_ROT_CHANNELS)
+    stretch = tr.rolling(5).sum() / (tr.rolling(63).std() * np.sqrt(5))
+    return (slow * (1.0 - 0.5 * (stretch > 1.5))).clip(0, 1).shift(2).fillna(0.5)
+
+
+def cn_split(score: float, tl_ok: bool, tl: float = 0.3) -> pd.Series:
+    """分数对应的 2/5/10/30 年期比例（合计 1）：0 → 65/30/5/0，0.5 → 10/45/45/0，1 → 0/15/(85−tl)/tl，中间线性插值。"""
+    weak, strong = max(0.0, 1 - 2 * score), max(0.0, 2 * score - 1)
+    mid = 1 - weak - strong
+    ts = 0.65 * weak + 0.10 * mid
+    tf = 0.30 * weak + 0.45 * mid + 0.15 * strong
+    lt = strong * tl if tl_ok else 0.0
+    return pd.Series({"CN_2Y": ts, "CN_5Y": tf, "CN_10Y": 1 - ts - tf - lt, "CN_30Y": lt})
+
+
+def _cn_rotate(ctx: _Ctx, w: pd.Series, p: V3Params, pools: list, short_scale: bool) -> pd.Series:
+    """把引擎的中国国债多头合计（最近 CN_ROT_POOL_WEEKS 周的平均）按趋势分数重新分到各期限。pools：这个引擎每周的多头合计。
+    short_scale：中国国债空头乘以（1 − 分数）（引擎 B）。"""
+    if not len(w) or not all(a in ctx.avail for a in ("CN_2Y", "CN_5Y", "CN_10Y")):
+        return w
+    if p.cn_rotation == "long":
+        s = 1.0
+    else:
+        sc = ctx.pre["cn_score"].loc[:ctx.t]
+        s = float(sc.iloc[-1]) if len(sc) else 0.5
+    cur = w.reindex(CN_BONDS).fillna(0.0)
+    pools.append(float(cur.clip(lower=0).sum()))
+    pool = float(np.mean(pools[-CN_ROT_POOL_WEEKS:]))
+    shorts = cur.clip(upper=0) * ((1 - s) if short_scale else 1.0)
+    tl_ok = ctx.t >= TL_LISTED and "CN_30Y" in ctx.avail
+    new = cn_split(s, tl_ok, p.cn_rotation_tl) * pool + shorts
+    new = new[new != 0]
+    return pd.concat([w.drop([a for a in CN_BONDS if a in w.index]), new]).groupby(level=0).sum()
+
+
 def engine_d(ctx: _Ctx, p: V3Params, others: dict) -> tuple:
     """返回 (仓位, 尾部保护强度 h)。others：其他引擎的波动 = 1 的仓位，按引擎权重合起来判断组合的股票风险。"""
     assets = [a for a in D_ASSETS if a in ctx.avail]
@@ -678,6 +745,12 @@ def run_v3(weekly: pd.DataFrame, sig: dict, p: V3Params = None, start=None, end=
     next_w = pd.Series(dtype=float)
     exante, rows_k = [], {}      # 每周合并仓位（缩放前）的事前波动；每周的缩放系数
     b_seen = []                  # 引擎 B 每周的信号强度（事前波动；所有信号都是满分时为 1）
+    cn_pools = {"B": [], "C": []}    # 期限轮动：引擎 B、C 每周的中国国债多头合计
+    rot = p.cn_rotation != "off"
+
+    def eng_b(ctx):
+        w = engine_b(ctx, p)
+        return _cn_rotate(ctx, w, p, cn_pools["B"], True) if rot else w
     b_relative = "B" in p.engines and p.b_strength == "relative"
     started = False
     for i, t in enumerate(dates):
@@ -693,18 +766,20 @@ def run_v3(weekly: pd.DataFrame, sig: dict, p: V3Params = None, start=None, end=
         ctx = _Ctx(t, set(avail), sigma, cov, pre)
         if t < first:
             # 建仓日之前不交易，只记下引擎 B 的信号强度：相对强弱的平均值和建仓日早晚无关
-            _b_relative(ctx, engine_b(ctx, p), b_seen, p.b_strength_window)
+            _b_relative(ctx, eng_b(ctx), b_seen, p.b_strength_window)
             continue
 
         W = {}
         if "A" in p.engines:
             W["A"] = engine_a(ctx, p)
         if "B" in p.engines:
-            W["B"] = engine_b(ctx, p)
+            W["B"] = eng_b(ctx)
             if p.b_strength == "relative":
                 W["B"] = _b_relative(ctx, W["B"], b_seen, p.b_strength_window)
         if "C" in p.engines:
             W["C"] = engine_c(ctx, p, R)
+            if rot:
+                W["C"] = _cn_rotate(ctx, W["C"], p, cn_pools["C"], False)
         h = 0.0
         if "D" in p.engines:
             W["D"], h = engine_d(ctx, p, {e: W[e] for e in W})
