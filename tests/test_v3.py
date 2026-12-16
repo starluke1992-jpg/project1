@@ -4,10 +4,10 @@ import pandas as pd
 import pytest
 
 from risk_parity import v3_data
-from risk_parity.v3 import (A_ASSETS, B_ASSETS, CN_COMM_FUT, V3Params, _buffer, _Ctx, _precompute,
-                            class_attribution, diversification, engine_a, engine_b, engine_c, engine_d,
-                            engine_attribution, engine_stats, ewma_corr, run_v3)
-from risk_parity.v3_data import CLASSES_V3, SINA_FUT, shift_bdays
+from risk_parity.v3 import (A_ASSETS, A_CARRY_GROUPS, B_ASSETS, CN_COMM_FUT, GL_COMM, US_BONDS, V3Params, _a_carry,
+                            _a_trend, _buffer, _Ctx, _precompute, class_attribution, diversification, engine_a,
+                            engine_b, engine_c, engine_d, engine_attribution, engine_stats, ewma_corr, run_v3)
+from risk_parity.v3_data import CLASSES_V3, EQ_CARRY, FX_CCY, SINA_FUT, shift_bdays
 
 VOL = {"股票": 0.18, "债券": 0.05, "外汇": 0.08, "商品": 0.25, "黄金": 0.15, "波动率": 0.7}
 
@@ -31,7 +31,10 @@ def make_v3(T=170, seed=0, late=40):
     carry.iloc[:late] = np.nan
     yields = pd.DataFrame({k: 3 + np.cumsum(rng.normal(0, 0.05, T)) for k in
                            ("USD_CASH", "UST_5Y_YLD", "UST_10Y_YLD", "UST_30Y_YLD")}, index=idx)
-    sig = {"carry": carry, "yields": yields,
+    # 引擎 A 外汇、股指的年化持有收益：缓慢变化
+    carry_a = pd.DataFrame({a: 0.02 * np.tanh(np.cumsum(rng.normal(0, 0.3, T))) for a in (*FX_CCY, *EQ_CARRY)},
+                           index=idx)
+    sig = {"carry": carry, "carry_a": carry_a, "yields": yields,
            "vix": pd.Series(20 + np.cumsum(rng.normal(0, 1, T)), index=idx).clip(lower=9),
            "dxy_ret": pd.Series(rng.normal(0, 0.01, T), index=idx),
            # 引擎 B 的宏观因子：缓慢变化、在 ±1 之间
@@ -111,7 +114,7 @@ def test_buffer_rules():
 
 def test_engines_are_unit_vol(data):
     weekly, sig = data
-    p = V3Params(b_strength="off")
+    p = V3Params(b_strength="off", a_caps=None)
     ctx, R = make_ctx(weekly, sig, p)
     others = {"A": engine_a(ctx, p), "B": engine_b(ctx, p), "C": engine_c(ctx, p, R)}
     d, h = engine_d(ctx, p, others)
@@ -219,6 +222,148 @@ def test_engine_a_trends_only_overseas(data):
     assert not {"CN_EQ", "CN_EQ500", "CN_10Y", "GOLD"} & set(w.index)
 
 
+def test_engine_a_trend_strength(data):
+    # 连续强弱：同一板块、同样标准化的两个资产，趋势强的仓位（按风险）大；只看方向时一样大
+    weekly, sig = data
+    p = V3Params(trend_lookbacks=(52,))
+    ctx, _ = make_ctx(weekly, sig, p)
+    assets = ["EUR", "GBP", "JPY"]
+    sig_ = ctx.sigma[assets]
+    ctx.pre["cum"][52] = ctx.pre["cum"][52].copy()
+    ctx.pre["cum"][52].loc[ctx.t, assets] = [0.25 * sig_["EUR"], 5.0 * sig_["GBP"], -1.0 * sig_["JPY"]]
+    sq = pd.Series(1.0, index=assets)
+    risk = lambda w: (w * sig_).abs()
+    w = _a_trend(ctx, p, assets, sq, sig_)
+    assert ctx.vol(w) == pytest.approx(1.0)
+    assert np.sign(w["JPY"]) < 0 < w["EUR"]
+    assert risk(w)["GBP"] / risk(w)["EUR"] == pytest.approx(1.0 / 0.125)    # 截断到 1 vs 0.25 / 2
+    assert risk(w)["JPY"] / risk(w)["EUR"] == pytest.approx(0.5 / 0.125)
+    w0 = _a_trend(ctx, V3Params(trend_lookbacks=(52,), a_trend="sign"), assets, sq, sig_)
+    assert risk(w0)["GBP"] / risk(w0)["EUR"] == pytest.approx(1.0)
+
+
+def test_engine_a_carry(data):
+    weekly, sig = data
+    p = V3Params()
+    ctx, _ = make_ctx(weekly, sig, p)
+    c = ctx.pre["carry_a"].loc[ctx.t]
+    w = _a_carry(ctx, p)
+    assert ctx.vol(w) == pytest.approx(1.0)
+    assert (np.sign(w) == np.sign(c[w.index])).all()            # 持有收益为正做多、为负做空
+    assert not set(w.index) & set(GL_COMM)                        # 海外商品 ETF 没有期限结构数据
+    assert all(any(a in w.index for a in m) for m in A_CARRY_GROUPS.values())
+    a = next(x for x in CN_COMM_FUT if x in w.index)               # 国内商品期货：近 4 周的中位数
+    assert c[a] == pytest.approx(sig["carry"][a].loc[:ctx.t].iloc[-4:].median())
+    y = sig["yields"].loc[ctx.t]                                    # 美国国债：收益率 − 现金利率
+    assert c["US_10Y"] == pytest.approx((y["UST_10Y_YLD"] - y["USD_CASH"]) / 100)
+    assert c["US_2Y"] == pytest.approx((y["UST_5Y_YLD"] - y["USD_CASH"]) * 1.75 / 4.75 / 100)
+    assert c["EUR"] == pytest.approx(sig["carry_a"].loc[ctx.t, "EUR"])
+    old = _a_carry(ctx, V3Params(a_carry="cn"))                    # 旧做法只用国内商品期货
+    assert set(old.index) <= set(CN_COMM_FUT) and len(old) >= 6
+
+
+def test_engine_a_caps(data):
+    weekly, sig = data
+    ctx, _ = make_ctx(weekly, sig, V3Params())
+    free = engine_a(ctx, V3Params(a_caps=None))
+    ev = 0.1
+    for caps in ((0.3, 0.05), (0.6, 0.12), (1.5, 0.5, 4.0), (0.3, 0.05, 3.0)):   # 只有单品种上限；加合计上限
+        capped = engine_a(ctx, V3Params(a_caps=caps))
+        pos = capped * ev
+        lim = pd.Series(np.where(pos.index.isin(US_BONDS), caps[0], caps[1]), index=pos.index)
+        gross = caps[2] if len(caps) == 3 else np.inf
+        assert ((free * ev).abs() > lim).any() or (free * ev).abs().sum() > gross   # 上限确实起作用
+        assert (pos.abs() <= lim + 1e-9).all() and pos.abs().sum() <= gross + 1e-9
+        v = ctx.vol(capped)
+        assert v <= 1 + 1e-9
+        full = bool((pos.abs() >= lim - 1e-9).all())                     # 每个品种都顶到了上限，放不大了
+        assert v == pytest.approx(1.0) or full or pos.abs().sum() == pytest.approx(gross)   # 能补回风险就补回
+        assert (np.sign(capped) == np.sign(free[capped.index])).all()
+    wide = engine_a(ctx, V3Params(a_caps=(100.0, 100.0, 1000.0)))  # 上限够宽时和不设上限一样
+    pd.testing.assert_series_equal(wide, free)
+
+
+def test_parse_bis_and_short_rates():
+    raw = b"FREQ,REF_AREA,TIME_PERIOD,OBS_VALUE\nD,US,2020-01-01,1.5\nD,US,2020-01-03,1.75\nD,XM,2020-01-01,0\n"
+    bis = v3_data.parse_bis(raw)
+    assert bis.loc["2020-01-03", "US"] == pytest.approx(0.0175)
+    shibor = pd.Series(2.0, index=pd.bdate_range("2019-10-01", periods=70))
+    r = v3_data.short_rates(bis, shibor, end="2020-01-06")
+    assert r.loc["2020-01-02", "USD"] == pytest.approx(0.015)       # 按自然日向后填充
+    assert r.loc["2020-01-06", "USD"] == pytest.approx(0.0175)
+    assert r.loc["2020-01-06", "EUR"] == 0.0
+    cny = r["CNY"].dropna()                                          # 一周 Shibor 过去 60 个交易日的平均
+    assert cny.index[0] == shibor.index[59] and cny.iloc[0] == pytest.approx(0.02)
+
+
+def test_dividend_yield_accrual_and_carry_rates():
+    d = pd.bdate_range("2015-01-01", "2020-12-31")
+    close = pd.Series(100.0, index=d)
+    adj = close * np.exp(0.03 * (d - d[0]).days / 365.25)            # 每年 3% 的分红
+    y = v3_data.dividend_yield(pd.DataFrame({"close": close, "adjclose": adj}))
+    assert y.loc[:"2017-12-29"].isna().all() and y.loc["2018-01-02":].notna().all()
+    assert y.iloc[-1] == pytest.approx(0.03, abs=1e-3)
+    # 每个区间用区间开始时的利率：1 月 4 日的变化只影响之后开始的区间
+    dates = pd.DatetimeIndex(["2020-01-02", "2020-01-03", "2020-01-06", "2020-01-07"])
+    rate = pd.Series([0.0365, 0.073], index=pd.DatetimeIndex(["2020-01-01", "2020-01-04"]))
+    a = v3_data.accrual(dates, rate)
+    assert list(a.index) == list(dates[1:])
+    assert a.values == pytest.approx([0.0001, 0.0003, 0.0002])
+    rates = pd.DataFrame({"USD": 0.05, "JPY": 0.0, "EUR": 0.02}, index=pd.date_range("2020-01-01", periods=10))
+    c = v3_data.carry_rates(rates, {"EWJ": pd.Series(0.02, index=pd.bdate_range("2019-12-30", periods=3))})
+    assert c["JPY"].iloc[0] == pytest.approx(-0.05) and c["EUR"].iloc[0] == pytest.approx(-0.03)
+    assert c["JP_EQ"].iloc[-1] == pytest.approx(0.02)                # 股息率 − 日元利率，向后填充
+    assert "GBP" not in c and "UK_EQ" not in c and "TW_EQ" not in c
+
+
+def test_load_v3_weekly_carry_and_exec_delay(monkeypatch, tmp_path):
+    """收益加上持有收益、成交晚一天的收益：用假数据检查加载流程，不联网。"""
+    d = pd.bdate_range("2014-01-01", "2020-06-30")
+    rng = np.random.default_rng(5)
+    walk = lambda: pd.Series(100 * np.exp(np.cumsum(rng.normal(0, 0.005, len(d)))), index=d)
+    level = {"USD_CASH": 5.0, "UST_5Y_YLD": 5.5, "UST_10Y_YLD": 6.0, "UST_30Y_YLD": 6.5, "VIX": 20.0}
+    prices = {}                       # 每个序列只生成一次，几次加载用同样的行情
+    monkeypatch.setattr(v3_data, "_yahoo",
+                        lambda name, t, cache, refresh: (pd.Series(level[name], index=d) if name in level
+                                                         else prices.setdefault(name, walk())).rename(name))
+    frame = pd.DataFrame({"close": 100.0, "adjclose": 100 * np.exp(0.03 * (d - d[0]).days / 365.25)}, index=d)
+    monkeypatch.setattr(v3_data, "_yahoo_frame", lambda name, t, cache, refresh: frame)
+    bis = pd.DataFrame({a: 0.0 for a in v3_data.BIS_AREAS.values()}, index=pd.date_range("2013-01-01", "2020-06-30"))
+    bis["US"] = 0.05
+    monkeypatch.setattr(v3_data, "_bis", lambda cache, refresh: bis)
+    fut = pd.DataFrame({"ret": rng.normal(0, 0.01, len(d)), "carry": 0.01, "contract": "X"}, index=d)
+    monkeypatch.setattr(v3_data, "build_continuous", lambda *a, **k: fut)
+    monkeypatch.setattr(v3_data.cn_macro, "load_raw", lambda path: {"shibor": pd.Series(2.0, index=d)})
+
+    w1, s1 = v3_data.load_v3_weekly(tmp_path)
+    w0, s0 = v3_data.load_v3_weekly(tmp_path, carry_returns=False)
+    span = slice("2016", "2019")
+    # 日元：利率 0，美元 5%：做多日元每年少赚约 5%；人民币：2% − 5%
+    assert (w1["JPY"] - w0["JPY"]).loc[span].mean() * 52 == pytest.approx(-0.05, abs=0.003)
+    assert (w1["CNY"] - w0["CNY"]).loc[span].mean() * 52 == pytest.approx(-0.03, abs=0.003)
+    # 日经：股息率 3% − 日元利率 0（3 年平均，2017 年起才有）；台湾没有数据，不变
+    assert (w1["JP_EQ"] - w0["JP_EQ"]).loc["2018":"2019"].mean() * 52 == pytest.approx(0.03, abs=0.003)
+    for a in ("TW_EQ", "US_EQ", "US_10Y", "WTI"):
+        pd.testing.assert_series_equal(w1[a], w0[a])
+    assert "carry_a" in s1 and "carry_a" not in s0
+    assert s1["carry_a"].loc["2019-06-28", "JPY"] == pytest.approx(-0.05)
+    assert s1["carry_a"].loc["2019-06-28", "US_EQ"] == pytest.approx(0.03 - 0.05, abs=1e-3)
+    # 晚一天成交：盈亏 = 日收益往前挪一天再按周复利；周度超额收益（信号用）不变
+    wd, sd = v3_data.load_v3_weekly(tmp_path, exec_delay=1)
+    pd.testing.assert_frame_equal(wd, w1)
+    daily = v3_data.load_v3_daily(tmp_path)[0]
+    pd.testing.assert_frame_equal(sd["pnl"], v3_data.to_weekly(daily.shift(-1)).reindex(wd.index))
+    assert "pnl" not in s1
+
+
+def test_v3_pnl_override(data, result):
+    # sig 里有 pnl 时用它算盈亏；仓位（信号）不变
+    weekly, sig = data
+    r2 = run_v3(weekly, dict(sig, pnl=weekly * 2), V3Params())
+    pd.testing.assert_frame_equal(r2.weights, result.weights)
+    pd.testing.assert_frame_equal(r2.contrib, result.contrib * 2)
+
+
 def test_shift_bdays_merges_weekend_sessions():
     # 周五 +1%、周六特别交易日 +2%：挪一个交易日后都落在下周一，复利合并
     r = pd.Series([0.01, 0.02, -0.01], index=pd.to_datetime(["2025-01-31", "2025-02-01", "2025-02-03"]))
@@ -288,8 +433,12 @@ def test_v3_no_lookahead(data):
     base = run_v3(weekly, sig, p)
     cut = weekly.index[-10]
     w2 = weekly.copy()
-    w2.loc[w2.index > cut] = w2.loc[w2.index > cut] * -3 + 0.02      # 改掉 cut 之后的收益
-    alt = run_v3(w2, sig, p)
+    w2.loc[w2.index > cut] = w2.loc[w2.index > cut] * -3 + 0.02      # 改掉 cut 之后的收益和信号用数据
+    sig2 = dict(sig)
+    for k in ("carry", "carry_a", "yields"):
+        sig2[k] = sig[k].copy()
+        sig2[k].loc[sig2[k].index > cut] = -sig2[k].loc[sig2[k].index > cut] * 5
+    alt = run_v3(w2, sig2, p)
     common = base.weights.index[base.weights.index <= cut]
     cols = base.weights.columns.union(alt.weights.columns)   # 之后才开仓的资产只出现在其中一边
     a = base.weights.reindex(columns=cols, fill_value=0.0).loc[common]
@@ -380,6 +529,10 @@ def test_v3_params_validation():
         V3Params(b_strength=True)
     with pytest.raises(ValueError):
         V3Params(b_strength_window=0)
+    for bad in (dict(trend_lookbacks=()), dict(trend_lookbacks=(0, 13)), dict(a_trend="binary"),
+                dict(a_carry="all"), dict(a_caps=(1.5,)), dict(a_caps=(1.5, 0.0, 4.0))):
+        with pytest.raises(ValueError):
+            V3Params(**bad)
 
 
 def test_cli_engine_weights():
@@ -403,6 +556,17 @@ def test_cli_b_options():
     for bad in ("", "-5", "x"):
         with pytest.raises(argparse.ArgumentTypeError):
             _days(bad)
+
+
+def test_cli_a_options():
+    import argparse
+    from risk_parity.__main__ import _caps
+    assert _caps("1.5,0.5,4") == (1.5, 0.5, 4.0)
+    assert _caps("1.5,0.5") == (1.5, 0.5)
+    assert _caps("off") is None
+    for bad in ("1", "1,0,3", "x", "1,2,3,4"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            _caps(bad)
 
 
 def test_plot_v3_smoke(result, tmp_path):

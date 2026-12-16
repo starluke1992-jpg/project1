@@ -81,6 +81,27 @@ def parse_yahoo(raw: bytes) -> pd.Series:
     有交易所时区名时按时区换算（含夏令时）。外汇、美元指数的日线时间戳是当地零点，
     只用固定时差的话，夏令时期间每根日线都会被记到前一天。
     """
+    r, idx = _yahoo_result(raw)
+    adj = r["indicators"].get("adjclose", [{}])[0].get("adjclose")
+    px = adj if adj is not None else r["indicators"]["quote"][0]["close"]
+    s = pd.Series(px, index=idx, dtype="float64")
+    return s[~s.index.duplicated(keep="last")].dropna().sort_index()
+
+
+def parse_yahoo_frame(raw: bytes) -> pd.DataFrame:
+    """同 parse_yahoo，但同时返回收盘价 close 和复权收盘价 adjclose（没有复权价时等于 close）。
+
+    两者之比的变化就是这段时间的分红（拆股不影响这个比值），用来算股息率。
+    """
+    r, idx = _yahoo_result(raw)
+    close = r["indicators"]["quote"][0]["close"]
+    adj = r["indicators"].get("adjclose", [{}])[0].get("adjclose")
+    df = pd.DataFrame({"close": close, "adjclose": adj if adj is not None else close}, index=idx, dtype="float64")
+    return df[~df.index.duplicated(keep="last")].dropna().sort_index()
+
+
+def _yahoo_result(raw: bytes):
+    """v8 chart 的 JSON → (result, 交易所当地日期)。"""
     r = json.loads(raw)["chart"]["result"][0]
     ts = r.get("timestamp")
     if not ts:
@@ -91,10 +112,7 @@ def parse_yahoo(raw: bytes) -> pd.Series:
         idx = utc.tz_convert(meta["exchangeTimezoneName"]).tz_localize(None).normalize()
     else:
         idx = (utc + pd.Timedelta(seconds=meta.get("gmtoffset", 0))).tz_localize(None).normalize()
-    adj = r["indicators"].get("adjclose", [{}])[0].get("adjclose")
-    px = adj if adj is not None else r["indicators"]["quote"][0]["close"]
-    s = pd.Series(px, index=idx, dtype="float64")
-    return s[~s.index.duplicated(keep="last")].dropna().sort_index()
+    return r, idx
 
 
 def parse_sina(raw: bytes) -> pd.Series:

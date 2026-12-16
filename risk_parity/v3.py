@@ -5,9 +5,17 @@
 
 引擎 A · 跨资产动量与期限结构
   海外股指、美国国债、外汇、海外商品和黄金，股票、债券、外汇、商品（含黄金）四个板块风险均衡。
-  三类信号各自缩放到相同波动后合成：多周期时间序列动量（4 / 13 / 26 / 52 周各一个子模块，
-  各自先缩放到波动 1）占 1/2，板块内的截面动量（过去 52 周、去掉最近 4 周）占 1/4，
-  国内商品期货的展期收益（期限结构；只有国内期货拿得到）占 1/4。
+  三类信号各自缩放到相同波动后合成：
+  1）时间序列动量占 1/2：13 / 26 / 52 周各一个子模块（各自先缩放到波动 1）。信号是连续的强弱：
+     累计收益 ÷（年化波动 × √(周数 ÷ 52)），截断到 ±2 后除以 2，趋势越明显仓位越大（a_trend）；
+  2）板块内的截面动量占 1/4（过去 52 周、去掉最近 4 周，按风险调整后的动量排序）；
+  3）Carry（持有收益）占 1/4：外汇 = 两国短端利差，股指 = 股息率 − 当地利率，美国国债 = 收益率 − 现金利率，
+     国内商品期货 = 展期收益（近 4 周的中位数）。持有收益 ÷ 波动截断到 ±1，决定方向和大小，四个板块风险均衡
+     （海外商品 ETF 没有期限结构数据，不参与；a_carry）。
+  单个品种的名义仓位有上限（按引擎 A 单独运行、目标波动 engine_vol 时计：美国国债每个 150%，其他每个 50%）。
+  超过上限的截断，其余仓位放大，把事前波动补回来（a_caps；可以再加一个合计上限，碰到时整体缩小）。
+  旧做法：a_trend="sign"（只看方向）、trend_lookbacks=(4, 13, 26, 52)、a_carry="cn"（只用国内商品期货的
+  展期收益横向排序）、a_caps=None（不设上限），数据用 carry_returns=False（外汇只算即期、外国股指只算价格）。
 引擎 B · 中国宏观
   只交易国内资产：沪深300、中证500、2/5/10/30 年国债期货、21 个商品期货、黄金、人民币。
   一半是宏观分：用真实宏观数据算的增长 G、通胀 I、信用 K、资金 L、仓单 S（见 cn_macro.py），
@@ -62,6 +70,7 @@ GL_COMM = ("WTI", "BRENT", "NATGAS", "GASOLINE", "BASE_METALS", "COPPER", "SILVE
 # 展期收益部分用国内商品期货，因为只有它们拿得到期限结构
 A_ASSETS = GLOBAL_EQ + US_BONDS + FX + GL_COMM + ("GL_GOLD",)
 A_GROUPS = {"股票": GLOBAL_EQ, "债券": US_BONDS, "外汇": FX, "商品": GL_COMM + ("GL_GOLD",)}   # 黄金归入商品板块
+A_CARRY_GROUPS = {"股票": GLOBAL_EQ, "债券": US_BONDS, "外汇": FX, "商品": CN_COMM_FUT}   # Carry 的四个板块
 B_ASSETS = ("CN_EQ", "CN_EQ500") + CN_BONDS + CN_COMM_FUT + ("GOLD", "CNY")
 C_MAP = {"CN_EQ": "CN_EQ", "US_EQ": "US_EQ", "JP_EQ": "JP_EQ", "IN_EQ": "IN_EQ", "CN_30Y": "BOND",
          "US_30Y": "US_BOND", "CN_COMM": "CN_COMM", "GL_COMM": "GL_COMM", "GOLD": "GOLD"}   # V3 名称 → V2 名称
@@ -101,7 +110,12 @@ class V3Params:
     halflife: float = 18.0            # 波动、相关性的指数加权半衰期（周）
     window: int = 156                 # 估计相关性最多用多少周
     min_history: int = 52             # 资产至少有多少周数据才交易
-    trend_lookbacks: tuple = (4, 13, 26, 52)
+    trend_lookbacks: tuple = (13, 26, 52)   # 引擎 A 时间序列动量的回看期（周）；旧做法 (4, 13, 26, 52)
+    a_trend: str = "strength"         # 引擎 A 的趋势信号："strength" 连续强弱（截断）；"sign" 只看方向（旧做法）
+    a_carry: str = "global"           # 引擎 A 的 Carry："global" 外汇、股指、美国国债、国内商品期货的持有收益；
+                                      # "cn" 只用国内商品期货的展期收益横向排序（旧做法）
+    a_caps: tuple = (1.5, 0.5)        # 引擎 A 的名义仓位上限：(美国国债每个, 其他每个) 或再加一个合计上限，
+                                      # 按单独运行、目标波动 engine_vol 时的仓位计；None 不设上限（旧做法）
     xs_lookback: int = 52
     xs_skip: int = 4
     macro_lookbacks: tuple = (13, 26)
@@ -144,6 +158,15 @@ class V3Params:
             raise ValueError(f"b_strength 只能是 relative、absolute 或 off，收到 {self.b_strength}")
         if self.b_strength_window < 1:
             raise ValueError("b_strength_window 至少 1 周")
+        if not self.trend_lookbacks or any(int(x) != x or x < 1 for x in self.trend_lookbacks):
+            raise ValueError("trend_lookbacks 是不小于 1 的整数周数，至少一个")
+        if self.a_trend not in ("strength", "sign"):
+            raise ValueError(f"a_trend 只能是 strength 或 sign，收到 {self.a_trend}")
+        if self.a_carry not in ("global", "cn"):
+            raise ValueError(f"a_carry 只能是 global 或 cn，收到 {self.a_carry}")
+        if self.a_caps is not None and (len(self.a_caps) not in (2, 3)
+                                        or not all(0 < float(x) < np.inf for x in self.a_caps)):
+            raise ValueError("a_caps 是两个或三个正数（美国国债每个、其他每个[、合计]），或 None")
         if self.engine_weights:
             bad = set(self.engine_weights) - set(self.engines)
             if bad:
@@ -267,6 +290,17 @@ def _precompute(R: pd.DataFrame, sig: dict, p: V3Params) -> dict:
                    .shift(p.xs_skip))
     pre["xs"] = mom / (sd_w * np.sqrt(WEEKS))
     pre["carry"] = sig["carry"].reindex(R.index)
+    # 引擎 A 的 Carry：年化持有收益（小数）
+    y = sig["yields"].reindex(R.index)
+    cash = y["USD_CASH"]
+    y2 = cash + (y["UST_5Y_YLD"] - cash) * (2 - 0.25) / (5 - 0.25)      # 2 年收益率：13 周和 5 年之间线性插值
+    parts = [pd.DataFrame({"US_2Y": y2, "US_5Y": y["UST_5Y_YLD"], "US_10Y": y["UST_10Y_YLD"],
+                           "US_30Y": y["UST_30Y_YLD"]}).sub(cash, axis=0) / 100,
+             pre["carry"].reindex(columns=[c for c in CN_COMM_FUT if c in pre["carry"]])
+             .rolling(4, min_periods=1).median()]
+    if sig.get("carry_a") is not None:
+        parts.append(sig["carry_a"].reindex(R.index))
+    pre["carry_a"] = pd.concat(parts, axis=1)
 
     def zscore(x: pd.Series, lookbacks) -> pd.Series:
         """把一个周度序列（收益或变化量）在多个回看期上的累计值标准化后截断到 ±1，再取平均。"""
@@ -317,10 +351,8 @@ def engine_a(ctx: _Ctx, p: V3Params) -> pd.Series:
     groups = {g: [a for a in m if a in assets] for g, m in A_GROUPS.items()}
     groups = {g: m for g, m in groups.items() if m}
     sq, sig = _sqrt_budgets(assets, groups), ctx.sigma[assets]
-    # 1）多周期时间序列动量：每个回看期一个子模块，各自先缩放到波动 1
-    ts_parts = [ctx.unit(np.sign(ctx.row(ctx.pre["cum"][L], assets)).fillna(0) * sq / sig)
-                for L in p.trend_lookbacks]
-    ts = ctx.unit(pd.concat(ts_parts, axis=1).fillna(0).mean(axis=1))
+    # 1）多周期时间序列动量
+    ts = _a_trend(ctx, p, assets, sq, sig)
     # 2）截面动量：每个类别内按风险调整后的动量排序，多强空弱
     xs = pd.Series(0.0, index=assets)
     for members in groups.values():
@@ -329,19 +361,72 @@ def engine_a(ctx: _Ctx, p: V3Params) -> pd.Series:
             rank = score.rank()
             xs[score.index] = 2 * (rank - 1) / (len(score) - 1) - 1
     xs = ctx.unit(xs * sq / sig)
-    # 3）展期收益：国内商品期货里，贴水（近月贵）的做多、升水的做空
-    comm = [a for a in CN_COMM_FUT if a in ctx.avail]
-    carry = ctx.row(ctx.pre["carry"], comm).dropna() if comm else pd.Series(dtype=float)
-    cr = pd.Series(dtype=float)
-    if len(carry) >= 6:
-        rank = carry.rank()
-        cr = ctx.unit((2 * (rank - 1) / (len(carry) - 1) - 1) / ctx.sigma[carry.index])
+    # 3）Carry
+    cr = _a_carry(ctx, p)
     parts = [(0.5, ts), (0.25, xs), (0.25, cr)]
     parts = [(k, w) for k, w in parts if len(w)]
     total = sum(k for k, _ in parts)
     w = pd.concat([w * (k / total) for k, w in parts], axis=1).fillna(0).sum(axis=1)
-    return ctx.unit(w)
+    return _a_caps(ctx, ctx.unit(w), p)
 
+
+def _a_trend(ctx: _Ctx, p: V3Params, assets, sq: pd.Series, sig: pd.Series) -> pd.Series:
+    """引擎 A 的时间序列动量（事前波动 = 1）：每个回看期一个子模块，各自先缩放到波动 1 再平均。
+
+    a_trend="strength"：信号 = 累计收益 ÷（年化波动 × √(周数 ÷ 52)），截断到 ±2 后除以 2；"sign"：只取方向 ±1。
+    """
+    parts = []
+    for L in p.trend_lookbacks:
+        cum = ctx.row(ctx.pre["cum"][L], assets)
+        s = np.sign(cum) if p.a_trend == "sign" else _clip_z(cum / (sig * np.sqrt(L / WEEKS)))
+        parts.append(ctx.unit(s.fillna(0) * sq / sig))
+    return ctx.unit(pd.concat(parts, axis=1).fillna(0).mean(axis=1))
+
+
+def _a_carry(ctx: _Ctx, p: V3Params) -> pd.Series:
+    """引擎 A 的 Carry 部分（事前波动 = 1）。"""
+    if p.a_carry == "cn":
+        # 旧做法：国内商品期货里，贴水（近月贵）的做多、升水的做空
+        comm = [a for a in CN_COMM_FUT if a in ctx.avail]
+        carry = ctx.row(ctx.pre["carry"], comm).dropna() if comm else pd.Series(dtype=float)
+        if len(carry) < 6:
+            return pd.Series(dtype=float)
+        rank = carry.rank()
+        return ctx.unit((2 * (rank - 1) / (len(carry) - 1) - 1) / ctx.sigma[carry.index])
+    # 持有收益为正的做多、为负的做空，大小按持有收益 ÷ 波动（截断到 ±1），四个板块风险均衡
+    cols = [a for a in ctx.pre["carry_a"].columns if a in ctx.avail]
+    c = ctx.row(ctx.pre["carry_a"], cols).dropna()
+    if len(c) < 6:
+        return pd.Series(dtype=float)
+    sig = ctx.sigma[c.index]
+    sq = _sqrt_budgets(list(c.index), A_CARRY_GROUPS)
+    return ctx.unit((c / sig).clip(-1.0, 1.0) * sq / sig)
+
+
+def _a_caps(ctx: _Ctx, w: pd.Series, p: V3Params) -> pd.Series:
+    """引擎 A 的名义仓位上限。w 是事前波动 = 1 的仓位；上限按乘以 engine_vol 之后的仓位计。
+
+    超过单品种上限的截断，其余仓位等比例放大，把事前波动补回 1；有合计上限且碰到时整体缩小，不再放大。
+    结果的事前波动可能小于 1（上限压住了仓位）。
+    """
+    if not p.a_caps or not len(w):
+        return w
+    rates, other = (float(x) / p.engine_vol for x in p.a_caps[:2])
+    gross = float(p.a_caps[2]) / p.engine_vol if len(p.a_caps) == 3 else np.inf
+    lim = pd.Series([rates if a in US_BONDS else other for a in w.index], index=w.index)
+    for _ in range(50):
+        w = w.clip(-lim, lim)
+        g = w.abs().sum()
+        if g > gross:
+            w = w * (gross / g)
+            break
+        v = ctx.vol(w)
+        if v <= 0 or v > 1 - 1e-6:
+            break
+        w = w / v
+    w = w.clip(-lim, lim)
+    g = w.abs().sum()
+    return w * (gross / g) if g > gross else w
 
 def _b_macro_proxy(ctx: _Ctx, assets) -> pd.Series:
     """旧做法：用价格代替宏观数据（工业品和中证500 = 增长，能化和农产品 = 通胀，10 年国债期货 = 货币条件）。"""
@@ -518,6 +603,8 @@ def run_v3(weekly: pd.DataFrame, sig: dict, p: V3Params = None, start=None, end=
     pre = _precompute(R, sig, p)
     R["CN_COMM"] = pre["basket_ret"]
     tradable = [c for c in weekly.columns]
+    # 算盈亏用的收益：默认就是周度超额收益；sig 里有 pnl（成交晚几天的收益）时用它，信号仍用 R
+    P = R[tradable] if sig.get("pnl") is None else sig["pnl"].reindex(index=R.index, columns=tradable)
     dates = R.index
     first = dates[0] if start is None else pd.Timestamp(start)
 
@@ -577,7 +664,7 @@ def run_v3(weekly: pd.DataFrame, sig: dict, p: V3Params = None, start=None, end=
         # 下一周的收益
         if i + 1 < len(dates):
             t1 = dates[i + 1]
-            r1 = R.loc[t1, tradable]
+            r1 = P.loc[t1, tradable]
             dw = new.reindex(new.index.union(held.index), fill_value=0) - held.reindex(
                 new.index.union(held.index), fill_value=0)
             c = _costs(dw, p)
@@ -621,7 +708,7 @@ def run_v3(weekly: pd.DataFrame, sig: dict, p: V3Params = None, start=None, end=
     eng_w = {e: pd.DataFrame(v).T.sort_index() for e, v in eng_w_all.items() if v}
     return V3Result(nav=nav, returns=returns, excess=excess, weights=weights, contrib=contrib,
                     turnover=pd.Series(turnover).sort_index().rename("turnover"), cost=cost_s,
-                    next_weights=next_w, params=p, asset_returns=R.loc[weights.index, order],
+                    next_weights=next_w, params=p, asset_returns=P.loc[weights.index, order],
                     engine_contrib=pd.DataFrame(rows_ec).T.sort_index(),
                     engine_returns=pd.DataFrame(rows_er).T.sort_index(), engine_weights=eng_w,
                     hedge_state=pd.Series(rows_h).sort_index().rename("hedge"),

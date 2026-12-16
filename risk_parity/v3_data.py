@@ -3,8 +3,14 @@
 和 V1 / V2 一样，所有收益都按 A股周五收盘时能看到的信息对齐，再复利成周度超额收益。
 
 - 美国上市的 ETF：复权价收益 − 美元现金收益（^IRX），相当于用美元融资持有
-- 外国股指：价格指数的收益直接当超额收益（不含股息，也不减当地利率，近似股指期货的收益）
-- 外汇：做多该货币、做空美元的即期汇率收益，不含利差
+- 外国股指：价格指数的收益，加上股息率减当地短端利率，近似股指期货的收益（台湾没有政策利率、
+  印度的 ETF 分红数据不全，这两个只用价格收益）
+- 外汇：做多该货币、做空美元的即期汇率收益，加上两国短端利差，近似外汇远期 / 期货的收益
+- 短端利率：各央行的政策利率（国际清算银行 BIS 汇总的日度数据；欧元区 2024 年 9 月以前是主要再融资利率，
+  比实际的货币市场利率高 0.25 ~ 0.5 个百分点；港元是基本利率）。人民币用一周 Shibor 过去 60 个交易日的平均，
+  2017 年起才有数据，之前人民币只算即期汇率
+- 股息率：在美国上市的对应 ETF 过去 3 年的分红 ÷ 价格（复权价与收盘价之比的变化）
+- carry_returns=False 恢复旧口径：外汇只算即期汇率，外国股指只算价格收益
 - A股 ETF：复权价收益 − 人民币现金收益
 - 国内期货：新浪的主力连续合约没有复权，换月那天的价差会被当成收益。这里另外下载每个单合约，
   逐日找出主力连续对应的是哪个合约（收盘价和持仓量完全相同），收益都在同一个合约内部计算，
@@ -14,6 +20,7 @@
 
 下载结果缓存在 cache_dir/v3/ 下。第一次运行要下载约 60 个 Yahoo 序列和一千多个期货合约，需要十几分钟。
 """
+import io
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -22,7 +29,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .data import DEFAULT_CACHE, TRADING_DAYS, US_TRADING_DAYS, _download, parse_yahoo, sina_url
+from . import cn_macro
+from .data import DEFAULT_CACHE, TRADING_DAYS, US_TRADING_DAYS, _download, parse_yahoo, parse_yahoo_frame, sina_url
 
 # 名称 -> (Yahoo 代码, 资产类别, 收益口径)
 #   usd：美国上市的 ETF，收益减美元现金；cny：A股 ETF，收益减人民币现金；px：外国指数的价格收益；
@@ -82,6 +90,19 @@ YAHOO_AUX = {
 }
 # 收盘时间早于 A股收盘的市场（日本、韩国、台湾、澳洲、A股本身），其余都用前一个交易日的收盘价
 EARLY_CLOSE = {"JP_EQ", "KR_EQ", "TW_EQ", "AU_EQ", "CN_EQ", "CN_EQ500", "GOLD"}
+
+# 引擎 A 的 Carry（持有收益）用到的数据
+# 各货币的短端利率：BIS 的央行政策利率（地区代码）；人民币另用一周 Shibor
+BIS_AREAS = {"USD": "US", "EUR": "XM", "GBP": "GB", "JPY": "JP", "AUD": "AU", "NZD": "NZ", "CAD": "CA",
+             "CHF": "CH", "KRW": "KR", "HKD": "HK"}
+FX_CCY = {"EUR": "EUR", "GBP": "GBP", "AUD": "AUD", "NZD": "NZD", "JPY": "JPY", "CAD": "CAD", "CHF": "CHF",
+          "CNY": "CNY"}   # 外汇资产 -> 做多的货币（做空美元）
+# 股指 -> (算股息率的美国上市 ETF, 当地货币)。台湾（BIS 没有它的政策利率）、印度（ETF 分红数据不全）不在里面
+EQ_CARRY = {"US_EQ": ("SPY", "USD"), "US_TECH": ("QQQ", "USD"), "US_SMALL": ("IWM", "USD"),
+            "EU_EQ": ("FEZ", "EUR"), "UK_EQ": ("EWU", "GBP"), "JP_EQ": ("EWJ", "JPY"), "HK_EQ": ("EWH", "HKD"),
+            "KR_EQ": ("EWY", "KRW"), "AU_EQ": ("EWA", "AUD"), "CA_EQ": ("EWC", "CAD")}
+DIV_YEARS = 3        # 股息率取过去几年的平均（个别年份的特别分红会被摊薄）
+SHIBOR_DAYS = 60     # 人民币利率：一周 Shibor 过去多少个交易日的平均（避开季末的跳动）
 
 ALL_MONTHS = tuple(range(1, 13))
 # 国内期货：名称 -> (新浪代码前缀, 资产类别, 板块, 主力合约通常在哪些月份)
@@ -151,6 +172,90 @@ def _yahoo(name: str, ticker: str, cache: Path, refresh: bool) -> pd.Series:
     path.parent.mkdir(parents=True, exist_ok=True)
     s.rename("close").to_csv(path, index_label="date")
     return s.rename(name)
+
+
+def _yahoo_frame(name: str, ticker: str, cache: Path, refresh: bool) -> pd.DataFrame:
+    """收盘价和复权收盘价（算股息率用），缓存在 cache/yahoo_tr/ 下。"""
+    path = cache / "yahoo_tr" / f"{name}.csv"
+    if path.exists() and not refresh:
+        return pd.read_csv(path, index_col=0, parse_dates=True)
+    df = parse_yahoo_frame(_download(yahoo_url_full(ticker)))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(path, index_label="date")
+    return df
+
+
+def bis_url(areas) -> str:
+    """BIS 的央行政策利率（WS_CBPOL，日度，只要数据列）。"""
+    return ("https://stats.bis.org/api/v1/data/WS_CBPOL/D." + "+".join(areas)
+            + "/all?format=csv&detail=dataonly&startPeriod=2000-01-01")
+
+
+def parse_bis(raw: bytes) -> pd.DataFrame:
+    """BIS 的 CSV（REF_AREA、TIME_PERIOD、OBS_VALUE，单位 %）→ 日期 × 地区代码的利率（小数）。"""
+    df = pd.read_csv(io.BytesIO(raw), usecols=["REF_AREA", "TIME_PERIOD", "OBS_VALUE"])
+    out = df.pivot_table(index="TIME_PERIOD", columns="REF_AREA", values="OBS_VALUE", aggfunc="last")
+    out.index = pd.to_datetime(out.index)
+    out.columns.name = None
+    return out.sort_index() / 100
+
+
+def _bis(cache: Path, refresh: bool) -> pd.DataFrame:
+    path = cache / "bis" / "policy_rates.csv"
+    if path.exists() and not refresh:
+        return pd.read_csv(path, index_col=0, parse_dates=True)
+    df = parse_bis(_download(bis_url(BIS_AREAS.values())))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(path, index_label="date")
+    return df
+
+
+def short_rates(bis: pd.DataFrame, shibor: pd.Series = None, end=None) -> pd.DataFrame:
+    """各货币的短端利率（小数），按自然日向后填充到 end。人民币用一周 Shibor（%）过去 SHIBOR_DAYS 个交易日的平均。"""
+    out = pd.DataFrame({ccy: bis[a] for ccy, a in BIS_AREAS.items() if a in bis.columns})
+    if shibor is not None and len(shibor):
+        cny = (shibor.sort_index() / 100).rolling(SHIBOR_DAYS, min_periods=SHIBOR_DAYS).mean().rename("CNY")
+        out = out.join(cny, how="outer")
+    if out.empty:
+        return out
+    last = out.index.max() if end is None else max(out.index.max(), pd.Timestamp(end))
+    return out.sort_index().reindex(pd.date_range(out.index.min(), last, freq="D").union(out.index)).ffill()
+
+
+def dividend_yield(px: pd.DataFrame, years: int = DIV_YEARS) -> pd.Series:
+    """过去 years 年的平均股息率（小数）：复权收盘价 ÷ 收盘价 的对数变化 ÷ 年数。不满 years 年时为缺失。"""
+    lr = np.log(px["adjclose"] / px["close"]).dropna()
+    past = lr.asof(lr.index - pd.DateOffset(years=years))
+    return pd.Series((lr.values - past.values) / years, index=lr.index)
+
+
+def carry_rates(rates: pd.DataFrame, divs: dict) -> pd.DataFrame:
+    """引擎 A 外汇、股指的年化持有收益（小数，自然日）：外汇 = 该货币利率 − 美元利率；股指 = 股息率 − 当地利率。
+
+    divs：ETF 代码 -> 股息率序列。缺数据的资产不在结果里，或在缺数据的日子是缺失值。
+    """
+    if rates.empty or "USD" not in rates:
+        return pd.DataFrame(index=rates.index)
+    out = {}
+    for a, ccy in FX_CCY.items():
+        if ccy in rates:
+            out[a] = rates[ccy] - rates["USD"]
+    for a, (etf, ccy) in EQ_CARRY.items():
+        if etf in divs and ccy in rates:
+            d = divs[etf].dropna()
+            d = d.reindex(rates.index.union(d.index)).ffill().reindex(rates.index)
+            out[a] = d - rates[ccy]
+    return pd.DataFrame(out, index=rates.index)
+
+
+def accrual(dates: pd.DatetimeIndex, rate: pd.Series) -> pd.Series:
+    """每个区间 (dates[i-1], dates[i]] 的持有收益：区间开始时的年化值 × 天数 / 365；缺数据的区间为 0。"""
+    rate = rate.dropna()
+    if len(dates) < 2 or rate.empty:
+        return pd.Series(0.0, index=dates[1:])
+    start = rate.asof(dates[:-1]).values
+    days = np.asarray((dates[1:] - dates[:-1]).days, dtype=float)
+    return pd.Series(np.nan_to_num(start) * days / 365, index=dates[1:])
 
 
 def _parse_sina_frame(raw: bytes) -> pd.DataFrame:
@@ -264,12 +369,23 @@ def shift_bdays(r: pd.Series, n: int) -> pd.Series:
 
 
 def load_v3_daily(cache_dir=DEFAULT_CACHE, refresh: bool = False, cash_rate: float = 0.016,
-                  tl_proxy_mult: float = 2.3, foreign_lag: int = 1, verbose: bool = False):
-    """日度超额收益（所有资产）、国内期货的日度展期收益、辅助序列（收益率、VIX、美元指数）。"""
+                  tl_proxy_mult: float = 2.3, foreign_lag: int = 1, verbose: bool = False,
+                  carry_returns: bool = True, macro_dir=None):
+    """日度超额收益（所有资产）、国内期货的日度展期收益、辅助序列（收益率、VIX、美元指数）、
+    引擎 A 外汇和股指的年化持有收益（carry_rates 的结果；carry_returns=False 时为空表）。"""
     cache = Path(cache_dir) / "v3"
     aux = pd.DataFrame({k: _yahoo(k, t, cache, refresh) for k, t in YAHOO_AUX.items()}).sort_index()
     usd = (aux["USD_CASH"].dropna() / 100 / US_TRADING_DAYS)
     cny = cash_rate / TRADING_DAYS
+
+    carry_a = pd.DataFrame()
+    if carry_returns:
+        shibor = cn_macro.load_raw(macro_dir or cn_macro.MACRO_DIR)["shibor"]
+        rates = short_rates(_bis(cache, refresh), shibor, end=pd.Timestamp.today().normalize())
+        divs = {etf: dividend_yield(_yahoo_frame(etf, etf, cache, refresh)) for etf, _ in EQ_CARRY.values()}
+        carry_a = carry_rates(rates, divs)
+    # 收益里要加上持有收益的：外汇（利差）和外国股指（股息率 − 当地利率）；美国 ETF 的复权收益已经含了
+    accrue_on = {a: carry_a[a] for a in carry_a.columns if YAHOO[a][2] in ("fx", "fxi", "px")}
 
     rets, carry = {}, {}
     for name, (ticker, _cls, kind) in YAHOO.items():
@@ -278,6 +394,8 @@ def load_v3_daily(cache_dir=DEFAULT_CACHE, refresh: bool = False, cash_rate: flo
         if kind == "fx":
             px = 1.0 / px
         r = px.pct_change().iloc[1:]
+        if name in accrue_on:
+            r = r + accrual(px.index, accrue_on[name])
         r = r[r.abs() < 0.5]   # 去掉个别明显的坏数据
         if kind == "usd":
             r = r - usd.reindex(r.index, method="ffill").fillna(0)
@@ -294,7 +412,7 @@ def load_v3_daily(cache_dir=DEFAULT_CACHE, refresh: bool = False, cash_rate: flo
     # 30年国债期货上市之前，用 10年国债期货 × 倍数代替（同 V1 / V2）
     proxy = tl_proxy_mult * daily["CN_10Y"]
     daily["CN_30Y"] = daily["CN_30Y"].where(daily.index >= TL_LISTED, proxy)
-    return daily, pd.DataFrame(carry).sort_index(), aux
+    return daily, pd.DataFrame(carry).sort_index(), aux, carry_a
 
 
 def to_weekly(daily: pd.DataFrame) -> pd.DataFrame:
@@ -307,15 +425,20 @@ def to_weekly(daily: pd.DataFrame) -> pd.DataFrame:
 
 
 def load_v3_weekly(cache_dir=DEFAULT_CACHE, refresh: bool = False, cash_rate: float = 0.016,
-                   tl_proxy_mult: float = 2.3, foreign_lag: int = 1, verbose: bool = False):
+                   tl_proxy_mult: float = 2.3, foreign_lag: int = 1, verbose: bool = False,
+                   carry_returns: bool = True, exec_delay: int = 0, macro_dir=None):
     """返回 (周度超额收益, 周度信号用数据)。信号用数据是一个 dict：
 
     - carry：国内期货每周最后一个交易日的年化展期收益
+    - carry_a：引擎 A 外汇、股指的年化持有收益（利差、股息率 − 利率；carry_returns=False 时没有）
     - yields：美国国债收益率（%，周末值）
     - vix：VIX 指数（周末值）
     - dxy_ret：美元指数的周收益
+    - pnl：只在 exec_delay > 0 时有。信号在周五收盘算出，晚 exec_delay 个交易日才成交时，每周实际赚到的收益
+      （日收益整体往前挪 exec_delay 天再按周复利）；run_v3 用它算盈亏，信号仍用周度超额收益
     """
-    daily, carry, aux = load_v3_daily(cache_dir, refresh, cash_rate, tl_proxy_mult, foreign_lag, verbose)
+    daily, carry, aux, carry_a = load_v3_daily(cache_dir, refresh, cash_rate, tl_proxy_mult, foreign_lag, verbose,
+                                               carry_returns, macro_dir)
     weekly = to_weekly(daily)
     if len(weekly) and daily.index.max() < weekly.index[-1]:
         weekly = weekly.iloc[:-1]  # 最后一周还没走完
@@ -329,4 +452,10 @@ def load_v3_weekly(cache_dir=DEFAULT_CACHE, refresh: bool = False, cash_rate: fl
         "vix": lastw(aux_l["VIX"].ffill()),
         "dxy_ret": lastw(aux_l["DXY"].ffill()).pct_change(),
     }
+    if len(carry_a.columns):
+        ca = carry_a.copy()
+        ca.index = ca.index + pd.offsets.BDay(foreign_lag)   # 利率、股息率按美国收盘后的数据对齐
+        sig["carry_a"] = lastw(ca[~ca.index.duplicated(keep="last")].ffill())
+    if exec_delay:
+        sig["pnl"] = to_weekly(daily.shift(-int(exec_delay))).reindex(weekly.index)
     return weekly, sig
